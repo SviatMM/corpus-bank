@@ -1,0 +1,24 @@
+# Python / середовище та кеші
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Секрети й локальні конфігурації (ніколи не комітимо в Git)
+.env
+.env.*
+!.env.example
+
+# Локальні завантаження медіа та системні утиліти
+src/static/assets/images/uploads/*
+!src/static/assets/images/uploads/.gitkeep
+tools/computer_use/
+*.log
+
+# Системні файли macOS
+.DS_Store

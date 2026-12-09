@@ -1,0 +1,38 @@
+# Python-середовище, кеші та скомпільовані байткод-файли
+.venv
+.venv/
+__pycache__
+**/__pycache__
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache
+.ruff_cache
+.mypy_cache
+
+# Git та службові файли ОС
+.git
+.gitignore
+.DS_Store
+
+# Локальні секрети (ніколи не копіюємо в Docker-образ)
+.env
+.env.local
+.env.*.local
+
+# Навчальні матеріали, тести та файли агента (не потрібні в production-образі)
+Python_Learning_Path_UA
+chat_history
+code
+tests
+tools
+.agents
+AGENTS.md
+FAST_TRACK_PLAN.md
+HANDOFF.md
+INTERVIEW_BANK.md
+
+# Конфігурація оркестрації (зміна compose/Makefile не має ламати кеш образу)
+Dockerfile
+docker-compose.yml
+Makefile

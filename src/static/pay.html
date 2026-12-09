@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="uk">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CORPUS BANK · Оплата рахунку</title>
+    <link rel="stylesheet" href="/static/bank.css" />
+  </head>
+  <body data-page="pay">
+    <header class="bank-header bank-header--compact">
+      <div class="bank-header__brand">
+        <span class="bank-mark">CB</span>
+        <div>
+          <div class="bank-title">CORPUS BANK · PAY</div>
+          <div class="bank-subtitle">ЗАХИЩЕНИЙ ХОСТИНГ ОПЛАТИ · HMAC-SHA256 WEBHOOK</div>
+        </div>
+      </div>
+      <div class="bank-header__actions">
+        <button type="button" id="btn-enable-push" class="bank-btn bank-btn--subtle">
+          Сповіщення macOS
+        </button>
+        <a href="/" class="bank-btn bank-btn--subtle">Кабінет банку ↗</a>
+      </div>
+    </header>
+
+    <main class="pay-shell">
+      <section id="pay-root" class="pay-card">
+        <p class="bank-muted">Завантаження платіжного інвойсу…</p>
+      </section>
+    </main>
+
+    <div id="bank-toast" class="bank-toast is-hidden" role="status"></div>
+    <script type="module" src="/static/bank.js"></script>
+  </body>
+</html>
