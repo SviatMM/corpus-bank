@@ -161,6 +161,46 @@ body {
   color: var(--green);
 }
 
+.bank-pill--user {
+  color: var(--ink);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.auth-field label {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.auth-input {
+  width: 100%;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--ink);
+  padding: 11px 12px;
+  font-size: 14px;
+  font-family: var(--font);
+  outline: none;
+}
+
+.auth-input:focus {
+  border-color: var(--ink);
+}
+
 .bank-cards-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));

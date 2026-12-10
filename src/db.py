@@ -1,24 +1,43 @@
-"""Підключення до bank_db (PostgreSQL 18), SQL-трасування та стартовий сідінг банку."""
+"""Підключення та пулінг bank_db (PostgreSQL 18), SQL-трасування й сідінг банку."""
 
+import contextlib
 import logging
+import queue
+import threading
 import time
 import uuid
 from decimal import Decimal
 from pathlib import Path
+from typing import Any, Protocol, Self
 
 import psycopg
+from psycopg import pq, sql
 from psycopg.rows import dict_row
 
 from config import bank_settings
+from crypto import hash_password
+
+try:
+    from psycopg_pool import ConnectionPool as _PsycopgConnectionPool
+except ImportError:
+    _PsycopgConnectionPool = None  # type: ignore[assignment,misc]
 
 SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 sql_logger = logging.getLogger("corpus.bank.sql")
+DB_SESSION_OPTIONS = "-c lock_timeout=5000 -c statement_timeout=15000"
 
 
-class BankTracingCursor(psycopg.Cursor):
+class BankTracingCursor(psycopg.Cursor[Any]):
     """Курсор psycopg для CORPUS BANK із безпечним логуванням SQL і часу в мс."""
 
-    def execute(self, query, params=None, *, prepare=None, binary=False):
+    def execute(
+        self,
+        query: Any,
+        params: Any = None,
+        *,
+        prepare: bool | None = None,
+        binary: bool | None = None,
+    ) -> Self:
         """Виконати SQL-запит у bank_db і залогувати шаблон та тривалість."""
         # 1. Виконуємо запит і заміряємо час у мілісекундах
         started = time.perf_counter()
@@ -33,15 +52,222 @@ class BankTracingCursor(psycopg.Cursor):
         return result
 
 
-def get_bank_connection():
-    """Відкрити з'єднання з ізольованою базою bank_db."""
-    if bank_settings.log_sql:
-        return psycopg.connect(
-            bank_settings.database_url,
-            row_factory=dict_row,
-            cursor_factory=BankTracingCursor,
+class _PoolProtocol(Protocol):
+    """Контракт пулу з'єднань bank_db (psycopg_pool або LifoQueue fallback)."""
+
+    def getconn(self, timeout: float | None = None) -> psycopg.Connection[Any]: ...
+    def putconn(self, conn: psycopg.Connection[Any]) -> None: ...
+    def close(self) -> None: ...
+
+
+class _FallbackConnectionPool:
+    """Потокобезпечний fallback-пул на queue.LifoQueue без psycopg_pool."""
+
+    def __init__(
+        self,
+        conninfo: str,
+        *,
+        kwargs: dict[str, Any],
+        max_size: int = 20,
+        timeout: float = 30.0,
+    ) -> None:
+        """Ініціалізувати LIFO-чергу з'єднань та семафор обмеження пулу."""
+        self._conninfo = conninfo
+        self._kwargs = dict(kwargs)
+        self._timeout = timeout
+        self._closed = False
+        self._lock = threading.Lock()
+        self._sem = threading.BoundedSemaphore(max_size)
+        self._idle: queue.LifoQueue[psycopg.Connection[Any]] = queue.LifoQueue(
+            maxsize=max_size
         )
-    return psycopg.connect(bank_settings.database_url, row_factory=dict_row)
+
+    def getconn(self, timeout: float | None = None) -> psycopg.Connection[Any]:
+        """Отримати живе з'єднання з LIFO-пулу або відкрити нове в межах ліміту."""
+        # 1. Резервуємо слот у пулі з таймаутом
+        wait_timeout = self._timeout if timeout is None else timeout
+        if not self._sem.acquire(timeout=wait_timeout):
+            raise TimeoutError("Таймаут очікування вільного з'єднання bank_db")
+
+        try:
+            # 2. Пробуємо перевикористати здорове з'єднання з LIFO-черги
+            while True:
+                try:
+                    conn = self._idle.get_nowait()
+                except queue.Empty:
+                    break
+                if not conn.closed and not conn.broken:
+                    return conn
+                with contextlib.suppress(psycopg.Error):
+                    conn.close()
+
+            # 3. Якщо черга порожня — відкриваємо нове з'єднання з таймаутами БД
+            return psycopg.connect(self._conninfo, **self._kwargs)
+        except BaseException:
+            self._sem.release()
+            raise
+
+    def putconn(self, conn: psycopg.Connection[Any]) -> None:
+        """Повернути здорове з'єднання в LIFO-пул або закрити пошкоджене."""
+        # 1. Приводимо з'єднання до стану IDLE перед поверненням у пул
+        try:
+            if not conn.closed and not conn.broken:
+                if conn.info.transaction_status != pq.TransactionStatus.IDLE:
+                    conn.rollback()
+                with self._lock:
+                    if not self._closed:
+                        self._idle.put_nowait(conn)
+                        return
+            if not conn.closed:
+                conn.close()
+        except (psycopg.Error, queue.Full):
+            if not conn.closed:
+                with contextlib.suppress(psycopg.Error):
+                    conn.close()
+        finally:
+            self._sem.release()
+
+    def close(self) -> None:
+        """Закрити всі простоюючі з'єднання fallback-пулу."""
+        # 1. Позначаємо пул закритим і вивільняємо всі збережені конекти
+        with self._lock:
+            self._closed = True
+        while True:
+            try:
+                conn = self._idle.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if not conn.closed:
+                    conn.close()
+            except psycopg.Error:
+                pass
+
+
+class _PooledConnection:
+    """Обгортка пулового з'єднання bank_db із підтримкою with та close()."""
+
+    def __init__(self, pool: _PoolProtocol, conn: psycopg.Connection[Any]) -> None:
+        """Зберегти посилання на пул і видане з'єднання PostgreSQL."""
+        self._pool = pool
+        self._conn = conn
+        self._returned = False
+
+    def __enter__(self) -> "_PooledConnection":
+        """Повернути активне з'єднання для менеджера контексту."""
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Зафіксувати або відкотити транзакцію й повернути з'єднання в пул."""
+        try:
+            if not self._conn.closed:
+                if exc_type is None:
+                    if self._conn.info.transaction_status != pq.TransactionStatus.IDLE:
+                        self._conn.commit()
+                else:
+                    self._conn.rollback()
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        """Ідемпотентно повернути з'єднання в пул без закриття сокета."""
+        if self._returned:
+            return
+        self._returned = True
+        self._pool.putconn(self._conn)
+
+    def cursor(self, *args: Any, **kwargs: Any) -> Any:
+        """Делегувати створення курсора базовому з'єднанню psycopg."""
+        return self._conn.cursor(*args, **kwargs)
+
+    def execute(self, *args: Any, **kwargs: Any) -> Any:
+        """Делегувати пряме виконання SQL базовому з'єднанню psycopg."""
+        return self._conn.execute(*args, **kwargs)
+
+    def commit(self) -> None:
+        """Зафіксувати поточну транзакцію bank_db."""
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        """Відкотити поточну транзакцію bank_db."""
+        self._conn.rollback()
+
+    def transaction(self, *args: Any, **kwargs: Any) -> Any:
+        """Відкрити транзакцію або SAVEPOINT базового з'єднання."""
+        return self._conn.transaction(*args, **kwargs)
+
+    @property
+    def closed(self) -> bool:
+        """Повідомити, чи з'єднання вже закрите або повернуте в пул."""
+        return self._returned or self._conn.closed
+
+    @property
+    def info(self) -> Any:
+        """Повернути службову інформацію з'єднання PostgreSQL."""
+        return self._conn.info
+
+
+_pool_lock = threading.Lock()
+_bank_pool: _PoolProtocol | None = None
+
+
+def _build_connect_kwargs() -> dict[str, Any]:
+    """Сформувати параметри підключення psycopg із lock/statement таймаутами."""
+    # 1. Завжди задаємо row_factory=dict_row та жорсткі таймаути PostgreSQL
+    kwargs: dict[str, Any] = {
+        "row_factory": dict_row,
+        "options": DB_SESSION_OPTIONS,
+    }
+    if bank_settings.log_sql:
+        kwargs["cursor_factory"] = BankTracingCursor
+    return kwargs
+
+
+def _get_pool() -> _PoolProtocol:
+    """Ліниво ініціалізувати та повернути пул з'єднань bank_db."""
+    global _bank_pool
+    if _bank_pool is not None:
+        return _bank_pool
+
+    with _pool_lock:
+        if _bank_pool is not None:
+            return _bank_pool
+        conn_kwargs = _build_connect_kwargs()
+        if _PsycopgConnectionPool is not None:
+            # 1. Використовуємо офіційний psycopg_pool.ConnectionPool
+            _bank_pool = _PsycopgConnectionPool(
+                conninfo=bank_settings.database_url,
+                min_size=1,
+                max_size=20,
+                open=True,
+                kwargs=conn_kwargs,
+            )
+        else:
+            # 2. Fallback для контейнерів без перезбірки образу (--no-build)
+            _bank_pool = _FallbackConnectionPool(
+                bank_settings.database_url,
+                kwargs=conn_kwargs,
+                max_size=20,
+            )
+        return _bank_pool
+
+
+def close_bank_pool() -> None:
+    """Коректно закрити пул з'єднань bank_db при зупинці сервісу або тестів."""
+    global _bank_pool
+    with _pool_lock:
+        pool = _bank_pool
+        _bank_pool = None
+    if pool is not None:
+        pool.close()
+
+
+def get_bank_connection() -> _PooledConnection:
+    """Отримати пулове з'єднання з ізольованою базою bank_db."""
+    # 1. Дістаємо з'єднання з пулу й огортаємо у safe-менеджер транзакцій
+    pool = _get_pool()
+    conn = pool.getconn()
+    return _PooledConnection(pool, conn)
 
 
 def check_bank_db() -> bool:
@@ -92,6 +318,12 @@ SEED_CUSTOMER_ACCOUNTS = [
         2028,
     ),
 ]
+
+SEED_DEV_CUSTOMER_USERS: tuple[tuple[str, str, str], ...] = (
+    ("hmarasvatoslav@gmail.com", "Мицик Святослав", "bank2026"),
+    ("client@corpusterrae.ua", "Ткач Олександр", "bank2026"),
+    ("lowbalance@corpusterrae.ua", "Тестовий рахунок (малий залишок)", "bank2026"),
+)
 
 
 BANK_DOMAIN_CONSTRAINTS: list[tuple[str, str, str]] = [
@@ -149,14 +381,62 @@ BANK_DOMAIN_CONSTRAINTS: list[tuple[str, str, str]] = [
 ]
 
 
-def _ensure_bank_constraints(cur) -> None:
-    """Ідемпотентно додати відсутні CHECK-обмеження до вже наявних таблиць bank_db."""
+def _ensure_bank_constraints(cur: Any) -> None:
+    """Ідемпотентно додати відсутні CHECK-обмеження через безпечний psycopg.sql."""
+    # 1. Завантажуємо існуючі імена CHECK-обмежень у поточній схемі
     cur.execute("SELECT conname FROM pg_constraint WHERE contype = 'c'")
     existing = {row["conname"] for row in cur.fetchall()}
+
+    # 2. Додаємо відсутні обмеження виключно через sql.SQL + sql.Identifier
     for table_name, conname, expr in BANK_DOMAIN_CONSTRAINTS:
         if conname in existing:
             continue
-        cur.execute(f"ALTER TABLE {table_name} ADD CONSTRAINT {conname} CHECK ({expr})")
+        stmt = sql.SQL("ALTER TABLE {} ADD CONSTRAINT {} CHECK ({})").format(
+            sql.Identifier(table_name),
+            sql.Identifier(conname),
+            sql.SQL(expr),
+        )
+        cur.execute(stmt)
+
+
+def _ensure_bank_user(
+    cur: Any,
+    *,
+    email: str,
+    full_name: str,
+    plain_password: str,
+    role: str,
+) -> int:
+    """Ідемпотентно створити користувача bank_users без повторного хешування."""
+    # 1. Перевіряємо наявність користувача за нормалізованим email
+    clean_email = email.strip().lower()
+    cur.execute(
+        "SELECT id FROM bank_users WHERE LOWER(email) = LOWER(%s)",
+        (clean_email,),
+    )
+    existing = cur.fetchone()
+    if existing is not None:
+        return int(existing["id"])
+
+    # 2. Хешуємо пароль через PBKDF2-HMAC-SHA256 (600k) лише при створенні
+    cur.execute(
+        """
+        INSERT INTO bank_users (email, password_hash, full_name, role)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (email) DO NOTHING
+        RETURNING id
+        """,
+        (clean_email, hash_password(plain_password), full_name, role),
+    )
+    inserted = cur.fetchone()
+    if inserted is not None:
+        return int(inserted["id"])
+
+    cur.execute(
+        "SELECT id FROM bank_users WHERE LOWER(email) = LOWER(%s)",
+        (clean_email,),
+    )
+    return int(cur.fetchone()["id"])
 
 
 def init_bank_db() -> None:
@@ -177,8 +457,8 @@ def init_bank_db() -> None:
             time.sleep(1)
 
 
-def _seed_bank_entities(cur) -> None:
-    """Засіяти казначейство, мерчанта CORPUS TERRAE та стартові картки клієнтів."""
+def _seed_bank_entities(cur: Any) -> None:
+    """Засіяти казначейство, мерчанта, користувачів bank_users і стартові картки."""
     # 1. Створюємо системний рахунок Казначейства (джерело поповнень у ledger)
     cur.execute(
         "SELECT id FROM accounts WHERE account_number = %s",
@@ -328,3 +608,32 @@ def _seed_bank_entities(cur) -> None:
             """,
             (acc_id, card_label, brand, last4, exp_m, exp_y),
         )
+
+    # 5. Засіюємо адміністратора банку (у всіх середовищах)
+    _ensure_bank_user(
+        cur,
+        email=bank_settings.bank_admin_email,
+        full_name="CORPUS BANK Admin",
+        plain_password=bank_settings.bank_admin_password,
+        role="admin",
+    )
+
+    # 6. У не-production середовищі засіюємо dev-клієнтів і прив'язуємо accounts.user_id
+    if bank_settings.app_env != "production":
+        for email, full_name, dev_password in SEED_DEV_CUSTOMER_USERS:
+            user_id = _ensure_bank_user(
+                cur,
+                email=email,
+                full_name=full_name,
+                plain_password=dev_password,
+                role="customer",
+            )
+            cur.execute(
+                """
+                UPDATE accounts
+                SET user_id = %s
+                WHERE LOWER(owner_email) = LOWER(%s)
+                  AND user_id IS NULL
+                """,
+                (user_id, email),
+            )

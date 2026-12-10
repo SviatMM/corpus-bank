@@ -1,5 +1,5 @@
 -- PostgreSQL 18 Ролі найменших привілеїв для незалежної БД bank_db
--- Застосунок CORPUS BANK працює під bank_app (NOSUPERUSER, лише DML).
+-- Застосунок CORPUS BANK працює під bank_app (NOSUPERUSER, DML + append-only ledger).
 -- Аналітика / звірка працює під bank_readonly (лише SELECT).
 
 DO $$
@@ -19,6 +19,8 @@ $$;
 GRANT CONNECT ON DATABASE bank_db TO bank_app;
 GRANT USAGE ON SCHEMA public TO bank_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO bank_app;
+REVOKE UPDATE, DELETE ON TABLE public.ledger_entries FROM bank_app;
+GRANT SELECT, INSERT ON TABLE public.ledger_entries TO bank_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO bank_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO bank_app;

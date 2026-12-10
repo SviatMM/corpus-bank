@@ -16,19 +16,25 @@
         </div>
       </div>
       <div class="bank-header__actions">
+        <span id="bank-user-badge" class="bank-pill bank-pill--user is-hidden"></span>
         <button type="button" id="btn-enable-push" class="bank-btn bank-btn--subtle">
           Увімкнути сповіщення macOS
         </button>
         <button type="button" id="btn-refresh-bank" class="bank-btn bank-btn--subtle">
           Оновити
         </button>
-        <a id="link-back-store" href="http://127.0.0.1:8000" class="bank-btn bank-btn--primary">
+        <button type="button" id="btn-logout-bank" class="bank-btn bank-btn--danger is-hidden">
+          Вийти
+        </button>
+        <a id="link-back-store" href="/" class="bank-btn bank-btn--primary is-hidden">
           До магазину CORPUS TERRAE ↗
         </a>
       </div>
     </header>
 
-    <main class="bank-container">
+    <section id="bank-auth-gate" class="pay-shell is-hidden"></section>
+
+    <main id="bank-dashboard-content" class="bank-container is-hidden">
       <section class="bank-section">
         <div class="bank-section__head">
           <h2>Рахунки та віртуальні картки</h2>
@@ -51,7 +57,7 @@
           </div>
           <div class="bank-tabs" role="tablist">
             <button type="button" class="bank-tab is-active" data-tab="ledger">Проводки (Ledger)</button>
-            <button type="button" class="bank-tab" data-tab="webhooks">HMAC Webhooks</button>
+            <button type="button" id="tab-webhooks-btn" class="bank-tab" data-tab="webhooks">HMAC Webhooks</button>
           </div>
           <div id="bank-ledger-list" class="bank-list"></div>
           <div id="bank-webhooks-list" class="bank-list is-hidden"></div>

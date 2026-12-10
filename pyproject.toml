@@ -6,12 +6,15 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.165.0",
     "psycopg[binary]>=3.3.9",
+    "psycopg-pool>=3.2.6",
     "uvicorn>=0.55.0",
 ]
 
 [dependency-groups]
 dev = [
+    "mypy>=1.14.0",
     "pytest>=8.3.0",
+    "pytest-cov>=6.0.0",
     "ruff>=0.9.0",
 ]
 
@@ -21,7 +24,16 @@ target-version = "py312"
 line-length = 88
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
+select = ["E", "F", "I", "UP", "B", "SIM", "W", "PT", "DTZ", "BLE"]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+files = ["src"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+check_untyped_defs = true
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

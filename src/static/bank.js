@@ -1,5 +1,5 @@
 /**
- * CORPUS BANK · Frontend UI (Dashboard + Hosted Checkout + Printable Receipts + macOS Web Notifications)
+ * CORPUS BANK · Frontend UI (Auth + Dashboard + Hosted Checkout + Receipts + Notifications)
  * Zero XSS: exclusively safe DOM node creation (no raw HTML injection).
  */
 
@@ -107,6 +107,7 @@ async function bankFetch(path, options = {}) {
   const res = await fetch(path, {
     method,
     headers,
+    credentials: "same-origin",
     body: body !== null ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => null);
@@ -116,6 +117,156 @@ async function bankFetch(path, options = {}) {
     throw err;
   }
   return data;
+}
+
+// =============================================================================
+// AUTH STATE & ZERO-XSS LOGIN CARD
+// =============================================================================
+let currentUser = null;
+let isAuthGateVisible = false;
+
+function isStaffUser(user) {
+  return Boolean(user && (user.role === "admin" || user.role === "operator"));
+}
+
+function updateHeaderAuthState(user) {
+  currentUser = user || null;
+  const badge = document.getElementById("bank-user-badge");
+  const logoutBtn = document.getElementById("btn-logout-bank");
+  if (badge) {
+    if (currentUser) {
+      badge.textContent = `${currentUser.full_name} · ${String(currentUser.role || "").toUpperCase()}`;
+      badge.classList.remove("is-hidden");
+    } else {
+      badge.textContent = "";
+      badge.classList.add("is-hidden");
+    }
+  }
+  if (logoutBtn) {
+    logoutBtn.classList.toggle("is-hidden", !currentUser);
+  }
+}
+
+function buildLoginCard({ title, subtitle, onAuthenticated }) {
+  const errorBox = el("div", { className: "pay-error is-hidden" });
+  const emailInput = el("input", {
+    className: "auth-input",
+    attrs: {
+      type: "email",
+      name: "email",
+      autocomplete: "username",
+      placeholder: "you@corpusterrae.ua",
+      required: "required",
+    },
+  });
+  const passwordInput = el("input", {
+    className: "auth-input",
+    attrs: {
+      type: "password",
+      name: "password",
+      autocomplete: "current-password",
+      placeholder: "••••••••",
+      required: "required",
+    },
+  });
+  const submitBtn = el("button", {
+    className: "bank-btn bank-btn--primary",
+    text: "Увійти в CORPUS BANK",
+    attrs: { type: "submit", style: "width:100%;padding:12px;font-size:13px" },
+  });
+
+  const form = el(
+    "form",
+    {
+      className: "auth-form",
+      on: {
+        submit: async (ev) => {
+          ev.preventDefault();
+          if (submitBtn.disabled) return;
+          errorBox.classList.add("is-hidden");
+          errorBox.textContent = "";
+          submitBtn.disabled = true;
+          submitBtn.textContent = "Перевірка облікових даних…";
+          try {
+            const res = await bankFetch("/api/v1/auth/login", {
+              method: "POST",
+              body: {
+                email: emailInput.value.trim(),
+                password: passwordInput.value,
+              },
+            });
+            updateHeaderAuthState(res.user);
+            showToast(`Вітаємо, ${res.user.full_name}`);
+            await onAuthenticated(res.user);
+          } catch (err) {
+            errorBox.textContent = err.message || "Помилка входу в CORPUS BANK";
+            errorBox.classList.remove("is-hidden");
+          } finally {
+            submitBtn.disabled = false;
+            submitBtn.textContent = "Увійти в CORPUS BANK";
+          }
+        },
+      },
+    },
+    [
+      el("div", { className: "pay-summary" }, [
+        el("span", { className: "bank-subtitle", text: "ЗАХИЩЕНА СЕСІЯ · PBKDF2-HMAC-SHA256" }),
+        el("div", { className: "bank-title", text: title }),
+        el("div", { className: "bank-muted", text: subtitle }),
+      ]),
+      errorBox,
+      el("div", { className: "auth-field" }, [
+        el("label", { text: "Email акаунта банку" }),
+        emailInput,
+      ]),
+      el("div", { className: "auth-field" }, [
+        el("label", { text: "Пароль" }),
+        passwordInput,
+      ]),
+      submitBtn,
+    ],
+  );
+
+  return el("div", { className: "pay-card" }, [form]);
+}
+
+function showDashboardAuthGate() {
+  isAuthGateVisible = true;
+  updateHeaderAuthState(null);
+  const gate = document.getElementById("bank-auth-gate");
+  const content = document.getElementById("bank-dashboard-content");
+  if (content) content.classList.add("is-hidden");
+  if (!gate) return;
+  gate.replaceChildren(
+    buildLoginCard({
+      title: "Вхід у кабінет CORPUS BANK",
+      subtitle: "Увійдіть під власним клієнтським або операторським обліковим записом.",
+      onAuthenticated: async () => {
+        isAuthGateVisible = false;
+        gate.classList.add("is-hidden");
+        gate.replaceChildren();
+        await loadDashboard();
+      },
+    }),
+  );
+  gate.classList.remove("is-hidden");
+}
+
+async function handleLogout(page) {
+  try {
+    await bankFetch("/api/v1/auth/logout", { method: "POST" });
+  } catch {
+    // Ignore logout network issues and clear local state anyway
+  }
+  updateHeaderAuthState(null);
+  lastSeenLedgerId = 0;
+  selectedCardId = null;
+  showToast("Сесію CORPUS BANK завершено");
+  if (page === "dashboard") {
+    showDashboardAuthGate();
+  } else if (page === "pay") {
+    await loadHostedCheckout();
+  }
 }
 
 function buildReceiptElement(rec) {
@@ -198,8 +349,33 @@ let lastSeenLedgerId = 0;
 async function loadDashboard({ notifyNew = false } = {}) {
   try {
     const data = await bankFetch("/api/v1/dashboard");
+    isAuthGateVisible = false;
+    updateHeaderAuthState(data.current_user || currentUser);
+
+    const gate = document.getElementById("bank-auth-gate");
+    const content = document.getElementById("bank-dashboard-content");
+    if (gate) gate.classList.add("is-hidden");
+    if (content) content.classList.remove("is-hidden");
+
     const storeLink = document.getElementById("link-back-store");
-    if (storeLink && data.store_url) storeLink.href = data.store_url;
+    if (storeLink && data.store_url) {
+      storeLink.href = data.store_url;
+      storeLink.classList.remove("is-hidden");
+    }
+
+    const webhooksTabBtn = document.getElementById("tab-webhooks-btn");
+    const webhooksList = document.getElementById("bank-webhooks-list");
+    const ledgerList = document.getElementById("bank-ledger-list");
+    const canSeeWebhooks = isStaffUser(currentUser);
+    if (webhooksTabBtn) {
+      webhooksTabBtn.classList.toggle("is-hidden", !canSeeWebhooks);
+      if (!canSeeWebhooks && webhooksTabBtn.classList.contains("is-active")) {
+        webhooksTabBtn.classList.remove("is-active");
+        document.querySelector('.bank-tab[data-tab="ledger"]')?.classList.add("is-active");
+        ledgerList?.classList.remove("is-hidden");
+        webhooksList?.classList.add("is-hidden");
+      }
+    }
 
     const checksumEl = document.getElementById("ledger-checksum-badge");
     if (checksumEl) {
@@ -217,7 +393,6 @@ async function loadDashboard({ notifyNew = false } = {}) {
     renderDashboardLedger(data.ledger || []);
     renderDashboardWebhooks(data.webhooks || []);
 
-    // Fire macOS notification if a fresh customer transaction arrived (e.g. refund from store!)
     const custEntries = (data.ledger || []).filter((e) => e.account_type === "customer");
     if (custEntries.length) {
       const maxId = Math.max(...custEntries.map((e) => e.id));
@@ -234,6 +409,12 @@ async function loadDashboard({ notifyNew = false } = {}) {
       lastSeenLedgerId = maxId;
     }
   } catch (err) {
+    if (err.status === 401) {
+      if (!isAuthGateVisible) {
+        showDashboardAuthGate();
+      }
+      return;
+    }
     showToast(err.message);
   }
 }
@@ -241,6 +422,7 @@ async function loadDashboard({ notifyNew = false } = {}) {
 function renderDashboardCards(accounts) {
   const grid = document.getElementById("bank-cards-grid");
   if (!grid) return;
+  const allowTopup = isStaffUser(currentUser);
 
   const cards = accounts.map((acc) => {
     const isMerchant = acc.account_type === "merchant";
@@ -254,34 +436,36 @@ function renderDashboardCards(accounts) {
 
     const actions = [];
     if (!isMerchant) {
-      const topupBtn = el("button", {
-        className: "bank-btn bank-btn--primary bank-btn--sm",
-        text: "+10 000 ₴",
-        attrs: { type: "button" },
-        on: {
-          click: async () => {
-            if (topupBtn.disabled) return;
-            topupBtn.disabled = true;
-            try {
-              const res = await bankFetch(`/api/v1/accounts/${acc.id}/topup`, {
-                method: "POST",
-                body: { amount: 10000 },
-              });
-              showToast(`Поповнено ${acc.owner_name} на +10 000 ₴`);
-              fireMacNotification(
-                `CORPUS BANK · +${fmtUAH(res.amount)}`,
-                `${acc.owner_name} · Новий залишок: ${fmtUAH(res.balance_after)}`,
-              );
-              await loadDashboard();
-            } catch (err) {
-              showToast(err.message || "Помилка поповнення рахунку");
-            } finally {
-              topupBtn.disabled = false;
-            }
+      if (allowTopup) {
+        const topupBtn = el("button", {
+          className: "bank-btn bank-btn--primary bank-btn--sm",
+          text: "+10 000 ₴",
+          attrs: { type: "button" },
+          on: {
+            click: async () => {
+              if (topupBtn.disabled) return;
+              topupBtn.disabled = true;
+              try {
+                const res = await bankFetch(`/api/v1/accounts/${acc.id}/topup`, {
+                  method: "POST",
+                  body: { amount: 10000 },
+                });
+                showToast(`Поповнено ${acc.owner_name} на +10 000 ₴`);
+                fireMacNotification(
+                  `CORPUS BANK · +${fmtUAH(res.amount)}`,
+                  `${acc.owner_name} · Новий залишок: ${fmtUAH(res.balance_after)}`,
+                );
+                await loadDashboard();
+              } catch (err) {
+                showToast(err.message || "Помилка поповнення рахунку");
+              } finally {
+                topupBtn.disabled = false;
+              }
+            },
           },
-        },
-      });
-      actions.push(topupBtn);
+        });
+        actions.push(topupBtn);
+      }
       if (acc.card_id) {
         const freezeBtn = el("button", {
           className: acc.is_frozen
@@ -475,6 +659,7 @@ async function loadHostedCheckout() {
 
   try {
     const data = await bankFetch(`/api/v1/invoices/${encodeURIComponent(invoiceId)}`);
+    updateHeaderAuthState(data.current_user || currentUser);
     const inv = data.invoice;
     const cards = data.cards || [];
 
@@ -488,6 +673,19 @@ async function loadHostedCheckout() {
 
     renderHostedCheckout(root, inv, cards, "");
   } catch (err) {
+    if (err.status === 401) {
+      updateHeaderAuthState(null);
+      root.replaceChildren(
+        buildLoginCard({
+          title: "Підтвердіть особу для оплати",
+          subtitle: "Увійдіть у свій акаунт CORPUS BANK, щоб обрати власну картку та сплатити інвойс.",
+          onAuthenticated: async () => {
+            await loadHostedCheckout();
+          },
+        }),
+      );
+      return;
+    }
     root.replaceChildren(
       el("div", { className: "pay-error", text: err.message }),
       el("a", { className: "bank-btn", text: "Повернутися в кабінет банку", attrs: { href: "/" } }),
@@ -587,7 +785,11 @@ function renderHostedCheckout(root, inv, cards, errorMsg, paidResult = null) {
   const payBtn = el("button", {
     className: "bank-btn bank-btn--primary",
     text: `Сплатити ${fmtUAH(inv.amount)}`,
-    attrs: { type: "button", style: "width:100%;padding:14px;font-size:14px" },
+    attrs: {
+      type: "button",
+      style: "width:100%;padding:14px;font-size:14px",
+      ...(cards.length ? {} : { disabled: "disabled" }),
+    },
     on: {
       click: async () => {
         if (!selectedCardId) return;
@@ -620,8 +822,11 @@ function renderHostedCheckout(root, inv, cards, errorMsg, paidResult = null) {
           }
           renderHostedCheckout(root, { ...inv, status: "paid" }, cards, "", res);
         } catch (err) {
+          if (err.status === 401) {
+            await loadHostedCheckout();
+            return;
+          }
           fireMacNotification("CORPUS BANK · Оплату відхилено", err.message);
-          // Reload fresh card balances & show real bank decline error
           try {
             const refreshed = await bankFetch(`/api/v1/invoices/${encodeURIComponent(inv.invoice_id)}`);
             renderHostedCheckout(root, refreshed.invoice, refreshed.cards || [], err.message);
@@ -643,8 +848,10 @@ function renderHostedCheckout(root, inv, cards, errorMsg, paidResult = null) {
     ]),
     errorMsg ? el("div", { className: "pay-error", text: errorMsg }) : null,
     el("div", { className: "bank-list" }, [
-      el("span", { className: "bank-subtitle", text: "ОБЕРІТЬ КАРТКУ CORPUS BANK (РЕАЛЬНИЙ БАЛАНС):" }),
-      ...cardButtons,
+      el("span", { className: "bank-subtitle", text: "ОБЕРІТЬ ВЛАСНУ КАРТКУ CORPUS BANK:" }),
+      ...(cardButtons.length
+        ? cardButtons
+        : [el("div", { className: "bank-muted", text: "До цього акаунта не прив'язано жодної активної картки." })]),
     ]),
     payBtn,
     el("div", { className: "virtual-card__actions" }, [
@@ -655,7 +862,7 @@ function renderHostedCheckout(root, inv, cards, errorMsg, paidResult = null) {
       }),
       el("a", {
         className: "bank-btn bank-btn--sm",
-        text: "Поповнити картку в кабінеті банку ↗",
+        text: "Кабінет CORPUS BANK ↗",
         attrs: { href: "/", target: "_blank", rel: "noopener noreferrer" },
       }),
     ]),
@@ -670,6 +877,8 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-enable-push")?.addEventListener("click", requestMacNotificationPermission);
 
   const page = document.body.dataset.page;
+  document.getElementById("btn-logout-bank")?.addEventListener("click", () => handleLogout(page));
+
   if (page === "dashboard") {
     const refreshBtn = document.getElementById("btn-refresh-bank");
     refreshBtn?.addEventListener("click", async () => {
@@ -696,7 +905,11 @@ document.addEventListener("DOMContentLoaded", () => {
       });
     }
     loadDashboard();
-    setInterval(() => loadDashboard({ notifyNew: true }), 4000);
+    setInterval(() => {
+      if (!isAuthGateVisible) {
+        loadDashboard({ notifyNew: true });
+      }
+    }, 4000);
   } else if (page === "pay") {
     loadHostedCheckout();
   }

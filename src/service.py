@@ -1,4 +1,4 @@
-"""Фінтех-логіка CORPUS BANK: подвійна бухгалтерія, оплати, рефанди й HMAC-вебхуки."""
+"""Фінтех-логіка CORPUS BANK: AuthN/AuthZ, подвійна бухгалтерія, рефанди й Outbox."""
 
 import json
 import logging
@@ -6,29 +6,45 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Any
+from urllib.parse import urlsplit
 
 import psycopg
 
 from config import bank_settings
-from crypto import generate_receipt_code, sign_webhook_payload, verify_secret_equal
+from crypto import (
+    generate_receipt_code,
+    generate_session_token,
+    hash_session_token,
+    sign_webhook_payload,
+    verify_password,
+    verify_password_dummy,
+    verify_secret_equal,
+)
 from db import get_bank_connection, money_float
 
 logger = logging.getLogger("corpus.bank.service")
+
+SESSION_TTL_HOURS = 12
+MAX_FAILED_LOGIN_ATTEMPTS = 5
+LOCKOUT_MINUTES = 15
+ALLOWED_CURRENCIES = ("UAH", "USD", "EUR")
 
 
 class BankError(Exception):
     """Доменний виняток фінтех-сервісу CORPUS BANK із кодом статусу HTTP."""
 
-    def __init__(self, message: str, status_code: int = 400):
+    def __init__(self, message: str, status_code: int = 400) -> None:
+        """Зберегти повідомлення помилки та відповідний HTTP-статус."""
         super().__init__(message)
         self.message = message
         self.status_code = status_code
 
 
 def _post_double_entry(
-    cur,
+    cur: Any,
     *,
     from_account_id: int,
     to_account_id: int,
@@ -38,7 +54,7 @@ def _post_double_entry(
     invoice_id: str | None = None,
     allow_negative_source: bool = False,
 ) -> tuple[Decimal, Decimal, str]:
-    """Провести атомарну проводку подвійної бухгалтерії з детермінованим FOR UPDATE."""
+    """Провести проводку подвійної бухгалтерії з перевіркою валют і FOR UPDATE."""
     if from_account_id == to_account_id:
         raise BankError("Рахунок списання і зарахування не можуть збігатися", 400)
     if amount <= Decimal("0.00"):
@@ -48,7 +64,7 @@ def _post_double_entry(
     locked_ids = sorted([from_account_id, to_account_id])
     cur.execute(
         """
-        SELECT id, balance, account_type, is_active
+        SELECT id, balance, account_type, currency, is_active
         FROM accounts
         WHERE id = ANY(%s)
         ORDER BY id
@@ -64,10 +80,26 @@ def _post_double_entry(
     if not src["is_active"] or not dst["is_active"]:
         raise BankError("Один із банківських рахунків деактивовано", 403)
 
+    # 2. Перевіряємо збіг валют рахунків (та інвойсу, якщо проводка прив'язана до нього)
+    if src["currency"] != dst["currency"]:
+        raise BankError(
+            f"Міжвалютні перекази заборонено: {src['currency']} != {dst['currency']}",
+            400,
+        )
+    if invoice_id is not None:
+        cur.execute("SELECT currency FROM invoices WHERE id = %s", (invoice_id,))
+        inv_cur_row = cur.fetchone()
+        if inv_cur_row is not None and inv_cur_row["currency"] != src["currency"]:
+            raise BankError(
+                f"Валюта інвойсу ({inv_cur_row['currency']}) не збігається "
+                f"з валютою рахунку ({src['currency']})",
+                400,
+            )
+
     src_balance = Decimal(str(src["balance"]))
     dst_balance = Decimal(str(dst["balance"]))
 
-    # 2. Перевіряємо достатність коштів на рахунку платника
+    # 3. Перевіряємо достатність коштів на рахунку платника
     if (
         not allow_negative_source
         and src["account_type"] != "treasury"
@@ -82,7 +114,7 @@ def _post_double_entry(
     new_src_balance = (src_balance - amount).quantize(Decimal("0.01"))
     new_dst_balance = (dst_balance + amount).quantize(Decimal("0.01"))
 
-    # 3. Оновлюємо обидва баланси та фіксуємо збалансовану пару в ledger_entries
+    # 4. Оновлюємо обидва баланси та фіксуємо збалансовану пару в ledger_entries
     cur.execute(
         "UPDATE accounts SET balance = %s WHERE id = %s",
         (new_src_balance, from_account_id),
@@ -123,59 +155,134 @@ def _post_double_entry(
     return new_src_balance, new_dst_balance, tx_group_id
 
 
-def _deliver_signed_webhook(
+def _insert_outbox_event(
+    cur: Any,
     *,
+    aggregate_type: str,
+    aggregate_id: str,
+    event_type: str,
+    target_url: str,
+    payload: dict[str, Any],
+) -> str:
+    """Записати подію у bank_outbox_events у межах поточної ACID-транзакції."""
+    # 1. Генеруємо UUID події й зберігаємо JSONB-конверт зі статусом pending
+    event_id = str(uuid.uuid4())
+    cur.execute(
+        """
+        INSERT INTO bank_outbox_events (
+            id, aggregate_type, aggregate_id, event_type,
+            target_url, payload_json, status
+        )
+        VALUES (%s, %s, %s, %s, %s, %s::jsonb, 'pending')
+        """,
+        (
+            event_id,
+            aggregate_type,
+            aggregate_id,
+            event_type,
+            target_url,
+            json.dumps(payload, ensure_ascii=False),
+        ),
+    )
+    return event_id
+
+
+def send_signed_webhook_http(
+    *,
+    event_id: str,
+    event_type: str,
+    target_url: str,
+    webhook_secret: str,
+    payload: dict[str, Any],
+    timeout: float = 3.0,
+) -> dict[str, Any]:
+    """Виконати одну швидку HTTP-доставку підписаного Timestamp-HMAC вебхука."""
+    # 1. Валідуємо схему http/https, серіалізуємо JSON і підписуємо Timestamp-HMAC
+    if urlsplit(target_url).scheme not in ("http", "https"):
+        return {
+            "event_id": event_id,
+            "event_type": event_type,
+            "http_status": 0,
+            "response_body": "Unsupported webhook URL scheme",
+            "signature": "sha256=invalid-scheme",
+            "timestamp": str(int(time.time())),
+            "delivered": False,
+            "error": "Unsupported webhook URL scheme",
+        }
+    raw_body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    timestamp = str(int(time.time()))
+    signature = sign_webhook_payload(raw_body, timestamp, webhook_secret)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    req = urllib.request.Request(
+        target_url,
+        data=raw_body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Corpus-Bank-Signature": signature,
+            "X-Corpus-Bank-Event": event_type,
+            "X-Corpus-Bank-Timestamp": timestamp,
+            "X-Corpus-Bank-Event-Id": event_id,
+        },
+    )
+
+    # 2. Робимо єдину швидку спробу доставки без блокуючих sleep у HTTP-воркері
+    http_status: int | None = None
+    response_body = ""
+    error_msg: str | None = None
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            http_status = int(resp.status)
+            response_body = resp.read().decode("utf-8", errors="replace")[:500]
+            if not (200 <= http_status < 300):
+                error_msg = f"HTTP {http_status}: {response_body[:200]}"
+    except urllib.error.HTTPError as exc:
+        http_status = int(exc.code)
+        response_body = exc.read().decode("utf-8", errors="replace")[:500]
+        error_msg = f"HTTP {http_status}: {response_body[:200]}"
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        http_status = 0
+        response_body = str(exc)[:500]
+        error_msg = response_body[:300] or type(exc).__name__
+
+    delivered = bool(http_status is not None and 200 <= http_status < 300)
+    return {
+        "event_id": event_id,
+        "event_type": event_type,
+        "http_status": http_status,
+        "response_body": response_body,
+        "signature": signature,
+        "timestamp": timestamp,
+        "delivered": delivered,
+        "error": error_msg,
+    }
+
+
+def _dispatch_outbox_event_fast(
+    *,
+    event_id: str,
     invoice_id: str,
     event_type: str,
     target_url: str,
     webhook_secret: str,
-    payload: dict,
-) -> dict:
-    """Надіслати підписаний HMAC-SHA256 вебхук мерчанту з повторами і логом."""
-    raw_body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
-        "utf-8"
+    payload: dict[str, Any],
+    timeout: float = 3.0,
+) -> dict[str, Any]:
+    """Спробувати доставити подію Outbox після COMMIT і зафіксувати статус у bank_db."""
+    # 1. Виконуємо одиночний HTTP-виклик поза межами транзакції БД (timeout=3s)
+    outcome = send_signed_webhook_http(
+        event_id=event_id,
+        event_type=event_type,
+        target_url=target_url,
+        webhook_secret=webhook_secret,
+        payload=payload,
+        timeout=timeout,
     )
-    signature = sign_webhook_payload(raw_body, webhook_secret)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    http_status = None
-    response_body = ""
-    attempts = 0
-
-    # 1. Намагаємося доставити вебхук із коротким backoff (до 3 спроб)
-    for attempt in range(1, 4):
-        attempts = attempt
-        timestamp = str(int(time.time()))
-        req = urllib.request.Request(
-            target_url,
-            data=raw_body,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "X-Corpus-Bank-Signature": signature,
-                "X-Corpus-Bank-Event": event_type,
-                "X-Corpus-Bank-Timestamp": timestamp,
-            },
-        )
-        try:
-            with opener.open(req, timeout=8) as resp:
-                http_status = resp.status
-                response_body = resp.read().decode("utf-8", errors="replace")[:500]
-                if 200 <= http_status < 300:
-                    break
-        except urllib.error.HTTPError as exc:
-            http_status = exc.code
-            response_body = exc.read().decode("utf-8", errors="replace")[:500]
-            if 400 <= exc.code < 500:
-                break
-        except Exception as exc:  # noqa: BLE001
-            http_status = 0
-            response_body = str(exc)[:500]
-
-        if attempt < 3:
-            time.sleep(0.4 * attempt)
-
-    # 2. Записуємо результат доставки у таблицю webhook_deliveries для аудиту
+    # 2. Фіксуємо аудит у webhook_deliveries і переводимо outbox у published/backoff
     with get_bank_connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
@@ -183,35 +290,61 @@ def _deliver_signed_webhook(
                 invoice_id, event_type, target_url, signature,
                 http_status, attempts, response_body
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, 1, %s)
             """,
             (
                 invoice_id,
                 event_type,
                 target_url,
-                signature,
-                http_status,
-                attempts,
-                response_body,
+                outcome["signature"],
+                outcome["http_status"],
+                outcome["response_body"],
             ),
         )
+        if outcome["delivered"]:
+            cur.execute(
+                """
+                UPDATE bank_outbox_events
+                SET status = 'published',
+                    attempts = 1,
+                    published_at = now(),
+                    next_retry_at = NULL,
+                    last_error = NULL
+                WHERE id = %s::uuid
+                """,
+                (event_id,),
+            )
+        else:
+            cur.execute(
+                """
+                UPDATE bank_outbox_events
+                SET attempts = 1,
+                    last_error = %s,
+                    next_retry_at = now() + interval '5 seconds'
+                WHERE id = %s::uuid
+                  AND status = 'pending'
+                """,
+                ((outcome["error"] or "Delivery failed")[:900], event_id),
+            )
 
     logger.info(
-        "[BANK WEBHOOK] %s -> %s (HTTP %s, attempts=%s)",
+        "[BANK OUTBOX] %s (%s) -> %s (HTTP %s, delivered=%s)",
         event_type,
+        event_id,
         target_url,
-        http_status,
-        attempts,
+        outcome["http_status"],
+        outcome["delivered"],
     )
     return {
+        "event_id": event_id,
         "event_type": event_type,
-        "http_status": http_status,
-        "attempts": attempts,
-        "delivered": bool(http_status and 200 <= http_status < 300),
+        "http_status": outcome["http_status"],
+        "attempts": 1,
+        "delivered": outcome["delivered"],
     }
 
 
-def _authenticate_merchant(cur, api_key: str) -> dict:
+def _authenticate_merchant(cur: Any, api_key: str) -> dict[str, Any]:
     """Перевірити API-ключ мерчанта в константному часі без timing-витоку."""
     # 1. Завантажуємо активних мерчантів без прямого SQL-порівняння ключа
     provided_key = (api_key or "").strip()
@@ -229,7 +362,7 @@ def _authenticate_merchant(cur, api_key: str) -> dict:
     )
 
     # 2. Порівнюємо ключі через hmac.compare_digest без передчасного виходу
-    matched: dict | None = None
+    matched: dict[str, Any] | None = None
     for row in cur.fetchall():
         if verify_secret_equal(provided_key, row["api_key"]):
             matched = row
@@ -239,11 +372,192 @@ def _authenticate_merchant(cur, api_key: str) -> dict:
     return matched
 
 
+def authenticate_merchant_key(api_key: str) -> dict[str, Any]:
+    """Публічна перевірка заголовка X-Merchant-Key із поверненням профілю мерчанта."""
+    with get_bank_connection() as conn, conn.cursor() as cur:
+        return _authenticate_merchant(cur, api_key)
+
+
+def login_bank_user(email: str, password: str) -> dict[str, Any]:
+    """Автентифікувати користувача банку із захистом від перебору й timing-оракула."""
+    # 1. Зчитуємо користувача без тримання блокування на час PBKDF2
+    clean_email = email.strip().lower()
+    with get_bank_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, email, password_hash, full_name, role, is_active,
+                   failed_login_attempts, locked_until
+            FROM bank_users
+            WHERE LOWER(email) = LOWER(%s)
+            """,
+            (clean_email,),
+        )
+        user = cur.fetchone()
+
+    now = datetime.now(UTC)
+    if user is None:
+        verify_password_dummy(password)
+        raise BankError("Невірний email або пароль", 401)
+    if not user["is_active"]:
+        verify_password_dummy(password)
+        raise BankError("Обліковий запис деактивовано", 403)
+    if user["locked_until"] is not None and user["locked_until"] > now:
+        raise BankError(
+            "Акаунт тимчасово заблоковано через 5 невдалих спроб входу. "
+            "Спробуйте через 15 хвилин.",
+            429,
+        )
+
+    # 2. Виконуємо PBKDF2-HMAC-SHA256 поза транзакцією БД
+    is_valid = verify_password(password, user["password_hash"])
+
+    # 3. Атомарно оновлюємо лічильник невдалих спроб або створюємо 12-годинну сесію
+    auth_error: BankError | None = None
+    login_result: dict[str, Any] | None = None
+    with get_bank_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, email, full_name, role, is_active,
+                   failed_login_attempts, locked_until
+            FROM bank_users
+            WHERE id = %s
+            FOR UPDATE
+            """,
+            (user["id"],),
+        )
+        fresh = cur.fetchone()
+        now = datetime.now(UTC)
+        if fresh is None or not fresh["is_active"]:
+            auth_error = BankError("Обліковий запис деактивовано", 403)
+        elif fresh["locked_until"] is not None and fresh["locked_until"] > now:
+            auth_error = BankError(
+                "Акаунт тимчасово заблоковано через 5 невдалих спроб входу. "
+                "Спробуйте через 15 хвилин.",
+                429,
+            )
+        elif not is_valid:
+            prior_attempts = (
+                0
+                if fresh["locked_until"] is not None and fresh["locked_until"] <= now
+                else int(fresh["failed_login_attempts"])
+            )
+            new_attempts = prior_attempts + 1
+            locked_until = (
+                now + timedelta(minutes=LOCKOUT_MINUTES)
+                if new_attempts >= MAX_FAILED_LOGIN_ATTEMPTS
+                else None
+            )
+            cur.execute(
+                """
+                UPDATE bank_users
+                SET failed_login_attempts = %s,
+                    locked_until = %s
+                WHERE id = %s
+                """,
+                (new_attempts, locked_until, fresh["id"]),
+            )
+            auth_error = BankError("Невірний email або пароль", 401)
+        else:
+            cur.execute(
+                """
+                UPDATE bank_users
+                SET failed_login_attempts = 0,
+                    locked_until = NULL
+                WHERE id = %s
+                """,
+                (fresh["id"],),
+            )
+            raw_token, token_hash = generate_session_token()
+            expires_at = now + timedelta(hours=SESSION_TTL_HOURS)
+            cur.execute(
+                """
+                INSERT INTO bank_sessions (bank_user_id, token_hash, expires_at)
+                VALUES (%s, %s, %s)
+                """,
+                (fresh["id"], token_hash, expires_at),
+            )
+            login_result = {
+                "access_token": raw_token,
+                "token_type": "bearer",
+                "expires_at": expires_at.isoformat(),
+                "user": {
+                    "id": int(fresh["id"]),
+                    "email": fresh["email"],
+                    "full_name": fresh["full_name"],
+                    "role": fresh["role"],
+                },
+            }
+
+    if auth_error is not None:
+        raise auth_error
+    if login_result is None:
+        raise BankError("Помилка створення сесії банку", 500)
+    return login_result
+
+
+def authenticate_bank_session(raw_token: str) -> dict[str, Any]:
+    """Перевірити Bearer/cookie токен сесії в bank_sessions і повернути користувача."""
+    # 1. Валідуємо наявність токена й обчислюємо його SHA-256 хеш
+    clean_token = (raw_token or "").strip()
+    if not clean_token:
+        raise BankError("Потрібна автентифікація CORPUS BANK", 401)
+    token_hash = hash_session_token(clean_token)
+
+    # 2. Звіряємо сесію, активність користувача та термін дії
+    with get_bank_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT s.id AS session_id, s.expires_at, s.revoked_at,
+                   u.id, u.email, u.full_name, u.role, u.is_active
+            FROM bank_sessions s
+            JOIN bank_users u ON u.id = s.bank_user_id
+            WHERE s.token_hash = %s
+            """,
+            (token_hash,),
+        )
+        row = cur.fetchone()
+
+    if (
+        row is None
+        or row["revoked_at"] is not None
+        or not row["is_active"]
+        or row["expires_at"] <= datetime.now(UTC)
+    ):
+        raise BankError("Сесія CORPUS BANK недійсна або завершена", 401)
+
+    return {
+        "id": int(row["id"]),
+        "session_id": int(row["session_id"]),
+        "email": row["email"],
+        "full_name": row["full_name"],
+        "role": row["role"],
+    }
+
+
+def logout_bank_session(raw_token: str | None) -> dict[str, bool]:
+    """Відкликати активну сесію користувача у bank_sessions."""
+    # 1. Позначаємо сесію відкликаною, якщо токен передано
+    clean_token = (raw_token or "").strip()
+    if clean_token:
+        token_hash = hash_session_token(clean_token)
+        with get_bank_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE bank_sessions
+                SET revoked_at = now()
+                WHERE token_hash = %s
+                  AND revoked_at IS NULL
+                """,
+                (token_hash,),
+            )
+    return {"ok": True}
+
+
 def _format_existing_invoice(
-    existing: dict,
+    existing: dict[str, Any],
     expected_order_id: str,
     expected_amount: Decimal,
-) -> dict:
+) -> dict[str, Any]:
     """Перевірити сумісність ідемпотентного інвойсу та сформувати відповідь."""
     # 1. Перевіряємо збіг замовлення та суми, щоб захиститись від колізії ключа
     existing_amount = Decimal(str(existing["amount"])).quantize(Decimal("0.01"))
@@ -278,18 +592,22 @@ def create_invoice(
     description: str,
     customer_email: str,
     return_url: str,
-) -> dict:
+    currency: str = "UAH",
+) -> dict[str, Any]:
     """Створити або ідемпотентно повернути платіжний інвойс для магазину-мерчанта."""
     normalized_amount = Decimal(str(amount)).quantize(Decimal("0.01"))
     if normalized_amount <= Decimal("0.00"):
         raise BankError("Сума інвойсу має бути більшою за 0", 400)
+    clean_currency = currency.strip().upper()
+    if clean_currency not in ALLOWED_CURRENCIES:
+        raise BankError("Непідтримувана валюта інвойсу", 400)
 
     merchant_id: int | None = None
     try:
         with get_bank_connection() as conn, conn.cursor() as cur:
             # 1. Автентифікуємо магазин-мерчант за X-Merchant-Key
             merchant = _authenticate_merchant(cur, merchant_api_key)
-            merchant_id = merchant["id"]
+            merchant_id = int(merchant["id"])
 
             # 2. Перевіряємо ідемпотентність: якщо інвойс існує — звіряємо й повертаємо
             cur.execute(
@@ -318,7 +636,7 @@ def create_invoice(
                     id, merchant_id, external_order_id, idempotency_key,
                     amount, currency, description, customer_email, return_url
                 )
-                VALUES (%s, %s, %s, %s, %s, 'UAH', %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     inv_id,
@@ -326,6 +644,7 @@ def create_invoice(
                     str(external_order_id),
                     idempotency_key,
                     normalized_amount,
+                    clean_currency,
                     description,
                     customer_email.strip().lower(),
                     return_url or bank_settings.store_public_url,
@@ -336,7 +655,7 @@ def create_invoice(
         with get_bank_connection() as conn, conn.cursor() as cur:
             if merchant_id is None:
                 merchant = _authenticate_merchant(cur, merchant_api_key)
-                merchant_id = merchant["id"]
+                merchant_id = int(merchant["id"])
             cur.execute(
                 """
                 SELECT id, external_order_id, amount, currency, status,
@@ -363,22 +682,26 @@ def create_invoice(
         "invoice_id": inv_id,
         "external_order_id": str(external_order_id),
         "amount": money_float(normalized_amount),
-        "currency": "UAH",
+        "currency": clean_currency,
         "status": "pending",
         "payment_url": f"{bank_settings.public_bank_url}/pay/{inv_id}",
         "bank_receipt_code": None,
     }
 
 
-def get_invoice_details(invoice_id: str) -> dict:
-    """Повернути деталі інвойсу й доступні картки для сторінки оплати CORPUS BANK."""
+def get_invoice_details(
+    invoice_id: str,
+    *,
+    current_user: dict[str, Any],
+) -> dict[str, Any]:
+    """Повернути деталі інвойсу й картки поточного користувача (або всі для admin)."""
     try:
         parsed_uuid = str(uuid.UUID(invoice_id))
     except ValueError as exc:
         raise BankError("Некоректний ідентифікатор інвойсу", 404) from exc
 
     with get_bank_connection() as conn, conn.cursor() as cur:
-        # 1. Завантажуємо інвойс і назву магазину-мерчанта
+        # 1. Завантажуємо інвойс, суму рефандів і назву магазину-мерчанта
         cur.execute(
             """
             SELECT
@@ -386,7 +709,15 @@ def get_invoice_details(invoice_id: str) -> dict:
                 i.customer_email, i.status, i.payer_account_id, i.payer_card_id,
                 i.return_url, i.bank_receipt_code, i.decline_reason,
                 i.created_at, i.paid_at, i.refunded_at,
-                m.name AS merchant_name, m.code AS merchant_code
+                m.name AS merchant_name, m.code AS merchant_code,
+                COALESCE(
+                    (
+                        SELECT SUM(r.amount)
+                        FROM refunds r
+                        WHERE r.invoice_id = i.id AND r.status = 'succeeded'
+                    ),
+                    0
+                ) AS refunded_amount
             FROM invoices i
             JOIN merchants m ON m.id = i.merchant_id
             WHERE i.id = %s
@@ -397,23 +728,42 @@ def get_invoice_details(invoice_id: str) -> dict:
         if inv is None:
             raise BankError("Платіжний інвойс не знайдено", 404)
 
-        # 2. Завантажуємо всі клієнтські картки з живими балансами
-        cur.execute(
-            """
-            SELECT
-                c.id AS card_id, c.card_label, c.brand, c.last4,
-                c.exp_month, c.exp_year, c.is_frozen,
-                a.id AS account_id, a.account_number, a.owner_email,
-                a.owner_name, a.balance, a.currency
-            FROM cards c
-            JOIN accounts a ON a.id = c.account_id
-            WHERE a.account_type = 'customer' AND a.is_active = TRUE
-            ORDER BY
-                CASE WHEN LOWER(a.owner_email) = LOWER(%s) THEN 0 ELSE 1 END,
-                a.id, c.id
-            """,
-            (inv["customer_email"],),
-        )
+        # 2. Завантажуємо виключно картки поточного користувача (або всі для admin)
+        if current_user["role"] == "admin":
+            cur.execute(
+                """
+                SELECT
+                    c.id AS card_id, c.card_label, c.brand, c.last4,
+                    c.exp_month, c.exp_year, c.is_frozen,
+                    a.id AS account_id, a.account_number, a.owner_email,
+                    a.owner_name, a.balance, a.currency
+                FROM cards c
+                JOIN accounts a ON a.id = c.account_id
+                WHERE a.account_type = 'customer' AND a.is_active = TRUE
+                ORDER BY
+                    CASE WHEN LOWER(a.owner_email) = LOWER(%s) THEN 0 ELSE 1 END,
+                    a.id, c.id
+                """,
+                (inv["customer_email"],),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT
+                    c.id AS card_id, c.card_label, c.brand, c.last4,
+                    c.exp_month, c.exp_year, c.is_frozen,
+                    a.id AS account_id, a.account_number, a.owner_email,
+                    a.owner_name, a.balance, a.currency
+                FROM cards c
+                JOIN accounts a ON a.id = c.account_id
+                WHERE a.account_type = 'customer'
+                  AND a.is_active = TRUE
+                  AND a.user_id = %s
+                ORDER BY a.id, c.id
+                """,
+                (current_user["id"],),
+            )
+
         cards = [
             {
                 "card_id": row["card_id"],
@@ -436,7 +786,7 @@ def get_invoice_details(invoice_id: str) -> dict:
             for row in cur.fetchall()
         ]
 
-    # 3. Повертаємо дані інвойсу та перелік карток
+    # 3. Повертаємо дані інвойсу, суму повернень та дозволений перелік карток
     return {
         "invoice": {
             "invoice_id": str(inv["id"]),
@@ -444,6 +794,7 @@ def get_invoice_details(invoice_id: str) -> dict:
             "merchant_code": inv["merchant_code"],
             "external_order_id": inv["external_order_id"],
             "amount": money_float(inv["amount"]),
+            "refunded_amount": money_float(inv["refunded_amount"]),
             "currency": inv["currency"],
             "description": inv["description"],
             "customer_email": inv["customer_email"],
@@ -458,18 +809,30 @@ def get_invoice_details(invoice_id: str) -> dict:
             ),
         },
         "cards": cards,
+        "current_user": {
+            "id": current_user["id"],
+            "email": current_user["email"],
+            "full_name": current_user["full_name"],
+            "role": current_user["role"],
+        },
     }
 
 
-def pay_invoice(invoice_id: str, card_id: int) -> dict:
-    """Списати кошти в ACID-транзакції подвійної бухгалтерії й надіслати webhook."""
+def pay_invoice(
+    invoice_id: str,
+    card_id: int,
+    *,
+    current_user: dict[str, Any],
+) -> dict[str, Any]:
+    """Списати кошти в ACID-транзакції з IDOR-перевіркою та Transactional Outbox."""
     try:
         parsed_uuid = str(uuid.UUID(invoice_id))
     except ValueError as exc:
         raise BankError("Некоректний ідентифікатор інвойсу", 404) from exc
 
-    webhook_job: dict | None = None
-    result_payload: dict | None = None
+    outbox_job: dict[str, Any] | None = None
+    result_payload: dict[str, Any] | None = None
+    decline_msg = ""
 
     with get_bank_connection() as conn, conn.cursor() as cur:
         # 1. Блокуємо інвойс і читаємо реквізити мерчанта
@@ -514,40 +877,58 @@ def pay_invoice(invoice_id: str, card_id: int) -> dict:
             raise BankError("Платіжну картку не знайдено", 404)
 
         cur.execute(
-            "SELECT owner_name, owner_email FROM accounts WHERE id = %s",
+            "SELECT id, user_id, owner_name, owner_email FROM accounts WHERE id = %s",
             (card["account_id"],),
         )
         payer_acc = cur.fetchone()
         if payer_acc is None:
             raise BankError("Банківський рахунок платника не знайдено", 404)
+
+        # 3. Захист від BOLA/IDOR: платити можна лише власною карткою або як admin
+        if (
+            current_user["role"] != "admin"
+            and payer_acc["user_id"] != current_user["id"]
+        ):
+            raise BankError("Заборонено оплачувати чужою платіжною карткою", 403)
         owner_name = payer_acc["owner_name"]
 
         now = datetime.now(UTC)
         if card["is_frozen"]:
+            reason = "Картку заморожено власником"
             cur.execute(
                 """
                 UPDATE invoices
                 SET status = 'declined',
                     payer_account_id = %s,
                     payer_card_id = %s,
-                    decline_reason = 'Картку заморожено власником'
+                    decline_reason = %s
                 WHERE id = %s
                 """,
-                (card["account_id"], card["card_id"], parsed_uuid),
+                (card["account_id"], card["card_id"], reason, parsed_uuid),
             )
-            webhook_job = {
+            declined_payload = {
+                "event_type": "invoice.declined",
+                "invoice_id": parsed_uuid,
+                "external_order_id": inv["external_order_id"],
+                "amount": money_float(inv["amount"]),
+                "currency": inv["currency"],
+                "reason": reason,
+            }
+            event_id = _insert_outbox_event(
+                cur,
+                aggregate_type="invoice",
+                aggregate_id=parsed_uuid,
+                event_type="invoice.declined",
+                target_url=inv["webhook_url"],
+                payload=declined_payload,
+            )
+            outbox_job = {
+                "event_id": event_id,
                 "invoice_id": parsed_uuid,
                 "event_type": "invoice.declined",
                 "target_url": inv["webhook_url"],
                 "webhook_secret": inv["webhook_secret"],
-                "payload": {
-                    "event_type": "invoice.declined",
-                    "invoice_id": parsed_uuid,
-                    "external_order_id": inv["external_order_id"],
-                    "amount": money_float(inv["amount"]),
-                    "currency": inv["currency"],
-                    "reason": "Картку заморожено власником",
-                },
+                "payload": declined_payload,
             }
             decline_msg = f"Картку •••• {card['last4']} заморожено в CORPUS BANK"
         elif (card["exp_year"], card["exp_month"]) < (now.year, now.month):
@@ -563,25 +944,35 @@ def pay_invoice(invoice_id: str, card_id: int) -> dict:
                 """,
                 (card["account_id"], card["card_id"], expired_reason, parsed_uuid),
             )
-            webhook_job = {
+            declined_payload = {
+                "event_type": "invoice.declined",
+                "invoice_id": parsed_uuid,
+                "external_order_id": inv["external_order_id"],
+                "amount": money_float(inv["amount"]),
+                "currency": inv["currency"],
+                "reason": expired_reason,
+            }
+            event_id = _insert_outbox_event(
+                cur,
+                aggregate_type="invoice",
+                aggregate_id=parsed_uuid,
+                event_type="invoice.declined",
+                target_url=inv["webhook_url"],
+                payload=declined_payload,
+            )
+            outbox_job = {
+                "event_id": event_id,
                 "invoice_id": parsed_uuid,
                 "event_type": "invoice.declined",
                 "target_url": inv["webhook_url"],
                 "webhook_secret": inv["webhook_secret"],
-                "payload": {
-                    "event_type": "invoice.declined",
-                    "invoice_id": parsed_uuid,
-                    "external_order_id": inv["external_order_id"],
-                    "amount": money_float(inv["amount"]),
-                    "currency": inv["currency"],
-                    "reason": expired_reason,
-                },
+                "payload": declined_payload,
             }
             decline_msg = expired_reason
         else:
             amount = Decimal(str(inv["amount"]))
             try:
-                # 3. Проводимо реальне списання (DEBIT клієнт / CREDIT мерчант)
+                # 4. Проводимо реальне списання (DEBIT клієнт / CREDIT мерчант)
                 new_payer_bal, _merchant_bal, tx_group_id = _post_double_entry(
                     cur,
                     from_account_id=card["account_id"],
@@ -610,59 +1001,100 @@ def pay_invoice(invoice_id: str, card_id: int) -> dict:
                         """,
                         (card["account_id"], card["card_id"], exc.message, parsed_uuid),
                     )
-                    webhook_job = {
+                    declined_payload = {
+                        "event_type": "invoice.declined",
+                        "invoice_id": parsed_uuid,
+                        "external_order_id": inv["external_order_id"],
+                        "amount": money_float(amount),
+                        "currency": inv["currency"],
+                        "reason": exc.message,
+                    }
+                    event_id = _insert_outbox_event(
+                        cur,
+                        aggregate_type="invoice",
+                        aggregate_id=parsed_uuid,
+                        event_type="invoice.declined",
+                        target_url=inv["webhook_url"],
+                        payload=declined_payload,
+                    )
+                    outbox_job = {
+                        "event_id": event_id,
                         "invoice_id": parsed_uuid,
                         "event_type": "invoice.declined",
                         "target_url": inv["webhook_url"],
                         "webhook_secret": inv["webhook_secret"],
-                        "payload": {
-                            "event_type": "invoice.declined",
-                            "invoice_id": parsed_uuid,
-                            "external_order_id": inv["external_order_id"],
-                            "amount": money_float(amount),
-                            "currency": inv["currency"],
-                            "reason": exc.message,
-                        },
+                        "payload": declined_payload,
                     }
                     decline_msg = exc.message
                 else:
                     raise
             else:
-                # 4. Фіксуємо оплату, банківську квитанцію та готуємо HMAC-вебхук
-                receipt_code = generate_receipt_code("CB")
-                cur.execute(
-                    """
-                    UPDATE invoices
-                    SET status = 'paid',
-                        payer_account_id = %s,
-                        payer_card_id = %s,
-                        bank_receipt_code = %s,
-                        decline_reason = NULL,
-                        paid_at = now()
-                    WHERE id = %s
-                    RETURNING paid_at
-                    """,
-                    (card["account_id"], card["card_id"], receipt_code, parsed_uuid),
+                # 5. Фіксуємо оплату з retry-циклом на SAVEPOINT при колізії квитанції
+                receipt_code = ""
+                paid_at = None
+                for attempt in range(5):
+                    candidate_code = generate_receipt_code("CB")
+                    try:
+                        with conn.transaction():
+                            cur.execute(
+                                """
+                                UPDATE invoices
+                                SET status = 'paid',
+                                    payer_account_id = %s,
+                                    payer_card_id = %s,
+                                    bank_receipt_code = %s,
+                                    decline_reason = NULL,
+                                    paid_at = now()
+                                WHERE id = %s
+                                RETURNING paid_at
+                                """,
+                                (
+                                    card["account_id"],
+                                    card["card_id"],
+                                    candidate_code,
+                                    parsed_uuid,
+                                ),
+                            )
+                            paid_at = cur.fetchone()["paid_at"]
+                            receipt_code = candidate_code
+                        break
+                    except psycopg.errors.UniqueViolation as exc:
+                        if attempt == 4:
+                            raise BankError(
+                                "Не вдалося згенерувати унікальний код квитанції",
+                                500,
+                            ) from exc
+
+                if paid_at is None:
+                    raise BankError("Помилка фіксації часу оплати інвойсу", 500)
+                paid_payload = {
+                    "event_type": "invoice.paid",
+                    "invoice_id": parsed_uuid,
+                    "external_order_id": inv["external_order_id"],
+                    "amount": money_float(amount),
+                    "currency": inv["currency"],
+                    "bank_receipt_code": receipt_code,
+                    "card_last4": card["last4"],
+                    "payer_name": owner_name,
+                    "payer_balance_after": money_float(new_payer_bal),
+                    "tx_group_id": tx_group_id,
+                    "paid_at": paid_at.isoformat(),
+                }
+                event_id = _insert_outbox_event(
+                    cur,
+                    aggregate_type="invoice",
+                    aggregate_id=parsed_uuid,
+                    event_type="invoice.paid",
+                    target_url=inv["webhook_url"],
+                    payload=paid_payload,
                 )
-                paid_at = cur.fetchone()["paid_at"]
-                webhook_job = {
+                outbox_job = {
+                    "event_id": event_id,
                     "invoice_id": parsed_uuid,
                     "event_type": "invoice.paid",
                     "target_url": inv["webhook_url"],
                     "webhook_secret": inv["webhook_secret"],
-                    "payload": {
-                        "event_type": "invoice.paid",
-                        "invoice_id": parsed_uuid,
-                        "external_order_id": inv["external_order_id"],
-                        "amount": money_float(amount),
-                        "currency": inv["currency"],
-                        "bank_receipt_code": receipt_code,
-                        "card_last4": card["last4"],
-                        "payer_name": owner_name,
-                        "payer_balance_after": money_float(new_payer_bal),
-                        "tx_group_id": tx_group_id,
-                        "paid_at": paid_at.isoformat(),
-                    },
+                    "payload": paid_payload,
                 }
                 result_payload = {
                     "status": "paid",
@@ -678,11 +1110,13 @@ def pay_invoice(invoice_id: str, card_id: int) -> dict:
                     "return_url": inv["return_url"],
                     "merchant_name": inv["merchant_name"],
                     "paid_at": paid_at.isoformat(),
+                    "outbox_event_id": event_id,
                 }
-                decline_msg = ""
 
-    # 5. Надсилаємо підписаний HMAC-SHA256 вебхук ПІСЛЯ коміту транзакції в bank_db
-    webhook_meta = _deliver_signed_webhook(**webhook_job) if webhook_job else None
+    # 6. Після COMMIT робимо одну швидку спробу доставки Outbox (3s, без sleep)
+    webhook_meta = (
+        _dispatch_outbox_event_fast(**outbox_job) if outbox_job is not None else None
+    )
     if result_payload is None:
         raise BankError(decline_msg or "Оплату відхилено банком", 402)
 
@@ -690,15 +1124,43 @@ def pay_invoice(invoice_id: str, card_id: int) -> dict:
     return result_payload
 
 
-def refund_invoice(*, merchant_api_key: str, invoice_id: str, reason: str = "") -> dict:
-    """Повернути кошти з рахунку мерчанта назад на картку покупця в bank_db."""
+def refund_invoice(
+    *,
+    merchant_api_key: str,
+    invoice_id: str,
+    reason: str = "",
+    amount: Decimal | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Провести частковий або повний ідемпотентний рефанд із записом у refunds."""
     try:
         parsed_uuid = str(uuid.UUID(invoice_id))
     except ValueError as exc:
         raise BankError("Некоректний ідентифікатор інвойсу", 404) from exc
 
+    requested_amount: Decimal | None = None
+    if amount is not None:
+        requested_amount = Decimal(str(amount)).quantize(Decimal("0.01"))
+        if requested_amount <= Decimal("0.00"):
+            raise BankError("Сума повернення має бути додатною", 400)
+
+    clean_idem = (idempotency_key or "").strip() or None
+    if clean_idem is not None and not (4 <= len(clean_idem) <= 120):
+        raise BankError("Довжина idempotency_key має бути від 4 до 120 символів", 400)
+    if clean_idem is None:
+        effective_idem = (
+            f"full-refund-{parsed_uuid}"
+            if requested_amount is None
+            else f"partial-{uuid.uuid4()}"
+        )
+    else:
+        effective_idem = clean_idem
+
+    outbox_job: dict[str, Any] | None = None
+    response_payload: dict[str, Any] | None = None
+
     with get_bank_connection() as conn, conn.cursor() as cur:
-        # 1. Авторизуємо мерчанта і блокуємо інвойс
+        # 1. Авторизуємо мерчанта і блокуємо інвойс (серіалізує паралельні рефанди)
         merchant = _authenticate_merchant(cur, merchant_api_key)
         cur.execute(
             """
@@ -713,24 +1175,112 @@ def refund_invoice(*, merchant_api_key: str, invoice_id: str, reason: str = "") 
         inv = cur.fetchone()
         if inv is None:
             raise BankError("Інвойс мерчанта не знайдено", 404)
-        if inv["status"] == "refunded":
+
+        invoice_amount = Decimal(str(inv["amount"])).quantize(Decimal("0.01"))
+
+        # 2. Перевіряємо ідемпотентність у refunds за (invoice_id, idempotency_key)
+        cur.execute(
+            """
+            SELECT id, amount, reason, status, ledger_tx_group_id, completed_at
+            FROM refunds
+            WHERE invoice_id = %s AND idempotency_key = %s
+            """,
+            (parsed_uuid, effective_idem),
+        )
+        existing_refund = cur.fetchone()
+        if existing_refund is not None:
+            existing_amt = Decimal(str(existing_refund["amount"])).quantize(
+                Decimal("0.01")
+            )
+            if requested_amount is not None and existing_amt != requested_amount:
+                raise BankError(
+                    "Idempotency-Key рефанду вже використано для іншої суми",
+                    409,
+                )
+            cur.execute(
+                """
+                SELECT COALESCE(SUM(amount), 0) AS refunded_total
+                FROM refunds
+                WHERE invoice_id = %s AND status = 'succeeded'
+                """,
+                (parsed_uuid,),
+            )
+            refunded_total = Decimal(str(cur.fetchone()["refunded_total"])).quantize(
+                Decimal("0.01")
+            )
+            remaining = max(Decimal("0.00"), invoice_amount - refunded_total)
             return {
-                "status": "refunded",
+                "status": "refunded"
+                if inv["status"] == "refunded"
+                else "partially_refunded",
+                "invoice_status": inv["status"],
+                "refund_id": str(existing_refund["id"]),
                 "invoice_id": parsed_uuid,
-                "amount": money_float(inv["amount"]),
+                "external_order_id": inv["external_order_id"],
+                "amount": money_float(existing_amt),
+                "refunded_total": money_float(refunded_total),
+                "remaining_amount": money_float(remaining),
+                "is_partial": inv["status"] != "refunded",
+                "tx_group_id": (
+                    str(existing_refund["ledger_tx_group_id"])
+                    if existing_refund["ledger_tx_group_id"]
+                    else None
+                ),
                 "already_refunded": True,
             }
+
+        # 3. Перевіряємо статус інвойсу та залишок доступної суми для повернення
+        if inv["status"] == "refunded":
+            if requested_amount is None and clean_idem is None:
+                return {
+                    "status": "refunded",
+                    "invoice_status": "refunded",
+                    "invoice_id": parsed_uuid,
+                    "external_order_id": inv["external_order_id"],
+                    "amount": money_float(invoice_amount),
+                    "refunded_total": money_float(invoice_amount),
+                    "remaining_amount": 0.0,
+                    "is_partial": False,
+                    "already_refunded": True,
+                }
+            raise BankError(
+                "За цим інвойсом уже проведено повне повернення коштів",
+                400,
+            )
+
         if inv["status"] != "paid" or inv["payer_account_id"] is None:
             raise BankError("Повернення можливе лише для оплаченого інвойсу", 400)
 
-        amount = Decimal(str(inv["amount"]))
-        # 2. Зворотна проводка подвійної бухгалтерії без від'ємного балансу мерчанта
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(amount), 0) AS refunded_total
+            FROM refunds
+            WHERE invoice_id = %s AND status = 'succeeded'
+            """,
+            (parsed_uuid,),
+        )
+        already_refunded = Decimal(str(cur.fetchone()["refunded_total"])).quantize(
+            Decimal("0.01")
+        )
+        remaining = (invoice_amount - already_refunded).quantize(Decimal("0.01"))
+        if remaining <= Decimal("0.00"):
+            raise BankError("За цим інвойсом не залишилось коштів для повернення", 400)
+
+        refund_amount = remaining if requested_amount is None else requested_amount
+        if refund_amount > remaining:
+            raise BankError(
+                f"Сума повернення ({refund_amount:.2f} {inv['currency']}) "
+                f"перевищує доступний залишок ({remaining:.2f} {inv['currency']})",
+                400,
+            )
+
+        # 4. Зворотна проводка подвійної бухгалтерії без від'ємного балансу мерчанта
         try:
             _m_bal, new_customer_bal, tx_group_id = _post_double_entry(
                 cur,
                 from_account_id=merchant["settlement_account_id"],
                 to_account_id=inv["payer_account_id"],
-                amount=amount,
+                amount=refund_amount,
                 description_debit=(
                     f"Повернення замовлення №{inv['external_order_id']} "
                     f"({reason or 'скасування клієнтом'})"
@@ -751,32 +1301,114 @@ def refund_invoice(*, merchant_api_key: str, invoice_id: str, reason: str = "") 
                 ) from exc
             raise
 
-        # 3. Оновлюємо статус інвойсу на refunded
+        # 5. Записуємо рефанд у таблицю refunds і оновлюємо статус інвойсу при повному
+        refund_id = str(uuid.uuid4())
         cur.execute(
             """
-            UPDATE invoices
-            SET status = 'refunded', refunded_at = now()
-            WHERE id = %s
+            INSERT INTO refunds (
+                id, invoice_id, idempotency_key, amount, reason,
+                status, ledger_tx_group_id, completed_at
+            )
+            VALUES (%s, %s, %s, %s, %s, 'succeeded', %s, now())
             """,
-            (parsed_uuid,),
+            (
+                refund_id,
+                parsed_uuid,
+                effective_idem,
+                refund_amount,
+                (reason or "")[:300],
+                tx_group_id,
+            ),
         )
 
-    return {
-        "status": "refunded",
-        "invoice_id": parsed_uuid,
-        "external_order_id": inv["external_order_id"],
-        "amount": money_float(amount),
-        "customer_balance_after": money_float(new_customer_bal),
-        "tx_group_id": tx_group_id,
-    }
+        new_refunded_total = (already_refunded + refund_amount).quantize(
+            Decimal("0.01")
+        )
+        new_remaining = (invoice_amount - new_refunded_total).quantize(Decimal("0.01"))
+        is_fully_refunded = new_refunded_total >= invoice_amount
+        invoice_status = "refunded" if is_fully_refunded else "paid"
+        if is_fully_refunded:
+            cur.execute(
+                """
+                UPDATE invoices
+                SET status = 'refunded', refunded_at = now()
+                WHERE id = %s
+                """,
+                (parsed_uuid,),
+            )
+
+        # 6. Записуємо подію invoice.refunded у bank_outbox_events у тій самій TX
+        refund_payload = {
+            "event_type": "invoice.refunded",
+            "invoice_id": parsed_uuid,
+            "refund_id": refund_id,
+            "external_order_id": inv["external_order_id"],
+            "amount": money_float(refund_amount),
+            "refunded_total": money_float(new_refunded_total),
+            "invoice_amount": money_float(invoice_amount),
+            "invoice_status": invoice_status,
+            "is_partial": not is_fully_refunded,
+            "currency": inv["currency"],
+            "reason": reason or "",
+            "tx_group_id": tx_group_id,
+        }
+        event_id = _insert_outbox_event(
+            cur,
+            aggregate_type="invoice",
+            aggregate_id=parsed_uuid,
+            event_type="invoice.refunded",
+            target_url=merchant["webhook_url"],
+            payload=refund_payload,
+        )
+        outbox_job = {
+            "event_id": event_id,
+            "invoice_id": parsed_uuid,
+            "event_type": "invoice.refunded",
+            "target_url": merchant["webhook_url"],
+            "webhook_secret": merchant["webhook_secret"],
+            "payload": refund_payload,
+        }
+        response_payload = {
+            "status": "refunded" if is_fully_refunded else "partially_refunded",
+            "invoice_status": invoice_status,
+            "refund_id": refund_id,
+            "invoice_id": parsed_uuid,
+            "external_order_id": inv["external_order_id"],
+            "amount": money_float(refund_amount),
+            "refunded_total": money_float(new_refunded_total),
+            "remaining_amount": money_float(new_remaining),
+            "is_partial": not is_fully_refunded,
+            "customer_balance_after": money_float(new_customer_bal),
+            "tx_group_id": tx_group_id,
+            "outbox_event_id": event_id,
+        }
+
+    # 7. Після COMMIT виконуємо швидку одноразову спробу доставки Outbox
+    if outbox_job is None or response_payload is None:
+        raise BankError("Помилка формування результату повернення", 500)
+    response_payload["webhook"] = _dispatch_outbox_event_fast(**outbox_job)
+    return response_payload
 
 
-def topup_account(account_id: int, amount: Decimal) -> dict:
-    """Поповнити клієнтську картку через подвійну бухгалтерію (DEBIT казначейство)."""
+def topup_account(
+    account_id: int,
+    amount: Decimal,
+    *,
+    current_user: dict[str, Any],
+) -> dict[str, Any]:
+    """Поповнити клієнтську картку через казначейство (лише admin або operator)."""
+    # 1. Перевіряємо RBAC-права на операцію емісії з казначейства
+    if current_user["role"] not in ("admin", "operator"):
+        raise BankError(
+            "Поповнення рахунків дозволено лише адміністратору або оператору банку",
+            403,
+        )
+
     normalized = Decimal(str(amount)).quantize(Decimal("0.01"))
     if normalized < Decimal("100.00") or normalized > Decimal("250000.00"):
         raise BankError("Сума поповнення має бути від 100 до 250 000 ₴", 400)
 
+    # 2. Знаходимо казначейство і цільовий клієнтський рахунок та проводимо проводку
     with get_bank_connection() as conn, conn.cursor() as cur:
         cur.execute(
             """
@@ -816,9 +1448,36 @@ def topup_account(account_id: int, amount: Decimal) -> dict:
     }
 
 
-def toggle_card_freeze(card_id: int, is_frozen: bool) -> dict:
-    """Заморозити або розморозити віртуальну картку в CORPUS BANK."""
+def toggle_card_freeze(
+    card_id: int,
+    is_frozen: bool,
+    *,
+    current_user: dict[str, Any],
+) -> dict[str, Any]:
+    """Заморозити або розморозити картку (лише власник або admin/operator)."""
     with get_bank_connection() as conn, conn.cursor() as cur:
+        # 1. Блокуємо картку та перевіряємо власника рахунку (захист від BOLA/IDOR)
+        cur.execute(
+            """
+            SELECT c.id, c.card_label, c.last4, c.is_frozen,
+                   a.user_id AS owner_user_id
+            FROM cards c
+            JOIN accounts a ON a.id = c.account_id
+            WHERE c.id = %s
+            FOR UPDATE OF c
+            """,
+            (card_id,),
+        )
+        card = cur.fetchone()
+        if card is None:
+            raise BankError("Картку не знайдено", 404)
+        if (
+            current_user["role"] not in ("admin", "operator")
+            and card["owner_user_id"] != current_user["id"]
+        ):
+            raise BankError("Заборонено керувати чужою карткою", 403)
+
+        # 2. Оновлюємо статус заморожування картки
         cur.execute(
             """
             UPDATE cards
@@ -829,102 +1488,287 @@ def toggle_card_freeze(card_id: int, is_frozen: bool) -> dict:
             (is_frozen, card_id),
         )
         row = cur.fetchone()
-        if row is None:
-            raise BankError("Картку не знайдено", 404)
     return dict(row)
 
 
-def get_bank_dashboard() -> dict:
-    """Повернути повний стан CORPUS BANK: рахунки, картки, інвойси, ledger і вебхуки."""
+def _format_account_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Серіалізувати рядок рахунку з прив'язаною віртуальною карткою."""
+    return {
+        "id": row["id"],
+        "account_number": row["account_number"],
+        "owner_email": row["owner_email"],
+        "owner_name": row["owner_name"],
+        "account_type": row["account_type"],
+        "currency": row["currency"],
+        "balance": money_float(row["balance"]),
+        "card_id": row["card_id"],
+        "card_label": row["card_label"],
+        "brand": row["brand"],
+        "last4": row["last4"],
+        "exp_month": row["exp_month"],
+        "exp_year": row["exp_year"],
+        "is_frozen": row["is_frozen"],
+    }
+
+
+def _format_invoice_row(
+    row: dict[str, Any],
+    *,
+    include_payer_pii: bool,
+) -> dict[str, Any]:
+    """Серіалізувати рядок інвойсу з опційним приховуванням PII покупця."""
+    return {
+        "invoice_id": str(row["id"]),
+        "merchant_name": row["merchant_name"],
+        "external_order_id": row["external_order_id"],
+        "amount": money_float(row["amount"]),
+        "refunded_amount": money_float(row["refunded_amount"]),
+        "currency": row["currency"],
+        "description": row["description"],
+        "status": row["status"],
+        "payer_name": row["payer_name"] if include_payer_pii else None,
+        "card_last4": row["card_last4"],
+        "bank_receipt_code": row["bank_receipt_code"],
+        "decline_reason": row["decline_reason"],
+        "payment_url": f"{bank_settings.public_bank_url}/pay/{row['id']}",
+        "created_at": row["created_at"].isoformat(),
+        "paid_at": row["paid_at"].isoformat() if row["paid_at"] else None,
+        "refunded_at": row["refunded_at"].isoformat() if row["refunded_at"] else None,
+    }
+
+
+def get_bank_dashboard(
+    *,
+    current_user: dict[str, Any] | None = None,
+    merchant: dict[str, Any] | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Повернути дашборд CORPUS BANK у межах прав доступу (merchant/admin/customer)."""
+    if merchant is None and current_user is None:
+        raise BankError("Потрібна автентифікація CORPUS BANK або X-Merchant-Key", 401)
+
+    effective_limit = max(1, min(int(limit), 200))
+
     with get_bank_connection() as conn, conn.cursor() as cur:
-        # 1. Завантажуємо клієнтські та мерчант-рахунки з їхніми картками
+        # 1. Обчислюємо глобальний інваріант подвійної бухгалтерії (0.00)
         cur.execute(
-            """
-            SELECT
-                a.id, a.account_number, a.owner_email, a.owner_name,
-                a.account_type, a.currency, a.balance, a.is_active,
-                c.id AS card_id, c.card_label, c.brand, c.last4,
-                c.exp_month, c.exp_year, c.is_frozen
-            FROM accounts a
-            LEFT JOIN cards c ON c.account_id = a.id
-            WHERE a.account_type IN ('customer', 'merchant')
-            ORDER BY CASE WHEN a.account_type = 'customer' THEN 0 ELSE 1 END, a.id
-            """
+            "SELECT COALESCE(SUM(signed_amount), 0) AS ledger_sum FROM ledger_entries"
         )
-        accounts = [
-            {
-                "id": r["id"],
-                "account_number": r["account_number"],
-                "owner_email": r["owner_email"],
-                "owner_name": r["owner_name"],
-                "account_type": r["account_type"],
-                "currency": r["currency"],
-                "balance": money_float(r["balance"]),
-                "card_id": r["card_id"],
-                "card_label": r["card_label"],
-                "brand": r["brand"],
-                "last4": r["last4"],
-                "exp_month": r["exp_month"],
-                "exp_year": r["exp_year"],
-                "is_frozen": r["is_frozen"],
-            }
-            for r in cur.fetchall()
-        ]
+        ledger_checksum = money_float(cur.fetchone()["ledger_sum"])
 
-        # 2. Завантажуємо останні 25 інвойсів із кодами квитанцій
-        cur.execute(
-            """
-            SELECT
-                i.id, i.external_order_id, i.amount, i.currency, i.description,
-                i.customer_email, i.status, i.bank_receipt_code, i.decline_reason,
-                i.created_at, i.paid_at, i.refunded_at,
-                m.name AS merchant_name, a.owner_name AS payer_name,
-                c.last4 AS card_last4
-            FROM invoices i
-            JOIN merchants m ON m.id = i.merchant_id
-            LEFT JOIN accounts a ON a.id = i.payer_account_id
-            LEFT JOIN cards c ON c.id = i.payer_card_id
-            ORDER BY i.created_at DESC
-            LIMIT 25
-            """
-        )
+        # 2. Звірка мерчанта за X-Merchant-Key: ZERO клієнтських PII та чужих рахунків
+        if merchant is not None:
+            cur.execute(
+                """
+                SELECT
+                    a.id, a.account_number, a.owner_email, a.owner_name,
+                    a.account_type, a.currency, a.balance, a.is_active,
+                    NULL::bigint AS card_id, NULL::text AS card_label,
+                    NULL::text AS brand, NULL::text AS last4,
+                    NULL::integer AS exp_month, NULL::integer AS exp_year,
+                    NULL::boolean AS is_frozen
+                FROM accounts a
+                WHERE a.id = %s
+                """,
+                (merchant["settlement_account_id"],),
+            )
+            accounts = [_format_account_row(r) for r in cur.fetchall()]
+
+            cur.execute(
+                """
+                SELECT
+                    i.id, i.external_order_id, i.amount, i.currency, i.description,
+                    i.status, i.bank_receipt_code, i.decline_reason,
+                    i.created_at, i.paid_at, i.refunded_at,
+                    m.name AS merchant_name, NULL::text AS payer_name,
+                    c.last4 AS card_last4,
+                    COALESCE(
+                        (
+                            SELECT SUM(r.amount)
+                            FROM refunds r
+                            WHERE r.invoice_id = i.id AND r.status = 'succeeded'
+                        ),
+                        0
+                    ) AS refunded_amount
+                FROM invoices i
+                JOIN merchants m ON m.id = i.merchant_id
+                LEFT JOIN cards c ON c.id = i.payer_card_id
+                WHERE i.merchant_id = %s
+                ORDER BY i.created_at DESC
+                LIMIT %s
+                """,
+                (merchant["id"], effective_limit),
+            )
+            invoices = [
+                _format_invoice_row(r, include_payer_pii=False) for r in cur.fetchall()
+            ]
+
+            cur.execute(
+                """
+                SELECT wd.id, wd.invoice_id, wd.event_type, wd.target_url,
+                       wd.http_status, wd.attempts, wd.signature, wd.created_at
+                FROM webhook_deliveries wd
+                JOIN invoices i ON i.id = wd.invoice_id
+                WHERE i.merchant_id = %s
+                ORDER BY wd.id DESC
+                LIMIT 25
+                """,
+                (merchant["id"],),
+            )
+            merchant_webhooks = [
+                {
+                    "id": r["id"],
+                    "invoice_id": str(r["invoice_id"]),
+                    "event_type": r["event_type"],
+                    "target_url": r["target_url"],
+                    "http_status": r["http_status"],
+                    "attempts": r["attempts"],
+                    "signature_preview": f"{r['signature'][:20]}...",
+                    "created_at": r["created_at"].isoformat(),
+                }
+                for r in cur.fetchall()
+            ]
+            return {
+                "scope": "merchant",
+                "accounts": accounts,
+                "invoices": invoices,
+                "ledger": [],
+                "ledger_checksum": ledger_checksum,
+                "webhooks": merchant_webhooks,
+                "store_url": bank_settings.store_public_url,
+            }
+
+        if current_user is None:
+            raise BankError("Потрібна автентифікація CORPUS BANK", 401)
+        is_staff = current_user["role"] in ("admin", "operator")
+        user_profile = {
+            "id": current_user["id"],
+            "email": current_user["email"],
+            "full_name": current_user["full_name"],
+            "role": current_user["role"],
+        }
+
+        # 3. Завантажуємо рахунки й картки (повний огляд для staff, власні для клієнта)
+        if is_staff:
+            cur.execute(
+                """
+                SELECT
+                    a.id, a.account_number, a.owner_email, a.owner_name,
+                    a.account_type, a.currency, a.balance, a.is_active,
+                    c.id AS card_id, c.card_label, c.brand, c.last4,
+                    c.exp_month, c.exp_year, c.is_frozen
+                FROM accounts a
+                LEFT JOIN cards c ON c.account_id = a.id
+                WHERE a.account_type IN ('customer', 'merchant')
+                ORDER BY CASE WHEN a.account_type = 'customer' THEN 0 ELSE 1 END, a.id
+                """
+            )
+        else:
+            cur.execute(
+                """
+                SELECT
+                    a.id, a.account_number, a.owner_email, a.owner_name,
+                    a.account_type, a.currency, a.balance, a.is_active,
+                    c.id AS card_id, c.card_label, c.brand, c.last4,
+                    c.exp_month, c.exp_year, c.is_frozen
+                FROM accounts a
+                LEFT JOIN cards c ON c.account_id = a.id
+                WHERE a.user_id = %s
+                ORDER BY a.id, c.id
+                """,
+                (current_user["id"],),
+            )
+        accounts = [_format_account_row(r) for r in cur.fetchall()]
+
+        # 4. Завантажуємо інвойси в межах ролі користувача
+        if is_staff:
+            cur.execute(
+                """
+                SELECT
+                    i.id, i.external_order_id, i.amount, i.currency, i.description,
+                    i.status, i.bank_receipt_code, i.decline_reason,
+                    i.created_at, i.paid_at, i.refunded_at,
+                    m.name AS merchant_name, a.owner_name AS payer_name,
+                    c.last4 AS card_last4,
+                    COALESCE(
+                        (
+                            SELECT SUM(r.amount)
+                            FROM refunds r
+                            WHERE r.invoice_id = i.id AND r.status = 'succeeded'
+                        ),
+                        0
+                    ) AS refunded_amount
+                FROM invoices i
+                JOIN merchants m ON m.id = i.merchant_id
+                LEFT JOIN accounts a ON a.id = i.payer_account_id
+                LEFT JOIN cards c ON c.id = i.payer_card_id
+                ORDER BY i.created_at DESC
+                LIMIT %s
+                """,
+                (effective_limit,),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT
+                    i.id, i.external_order_id, i.amount, i.currency, i.description,
+                    i.status, i.bank_receipt_code, i.decline_reason,
+                    i.created_at, i.paid_at, i.refunded_at,
+                    m.name AS merchant_name, a.owner_name AS payer_name,
+                    c.last4 AS card_last4,
+                    COALESCE(
+                        (
+                            SELECT SUM(r.amount)
+                            FROM refunds r
+                            WHERE r.invoice_id = i.id AND r.status = 'succeeded'
+                        ),
+                        0
+                    ) AS refunded_amount
+                FROM invoices i
+                JOIN merchants m ON m.id = i.merchant_id
+                LEFT JOIN accounts a ON a.id = i.payer_account_id
+                LEFT JOIN cards c ON c.id = i.payer_card_id
+                WHERE a.user_id = %s
+                   OR LOWER(i.customer_email) = LOWER(%s)
+                ORDER BY i.created_at DESC
+                LIMIT %s
+                """,
+                (current_user["id"], current_user["email"], effective_limit),
+            )
         invoices = [
-            {
-                "invoice_id": str(r["id"]),
-                "merchant_name": r["merchant_name"],
-                "external_order_id": r["external_order_id"],
-                "amount": money_float(r["amount"]),
-                "currency": r["currency"],
-                "description": r["description"],
-                "status": r["status"],
-                "payer_name": r["payer_name"],
-                "card_last4": r["card_last4"],
-                "bank_receipt_code": r["bank_receipt_code"],
-                "decline_reason": r["decline_reason"],
-                "payment_url": f"{bank_settings.public_bank_url}/pay/{r['id']}",
-                "created_at": r["created_at"].isoformat(),
-                "paid_at": r["paid_at"].isoformat() if r["paid_at"] else None,
-                "refunded_at": (
-                    r["refunded_at"].isoformat() if r["refunded_at"] else None
-                ),
-            }
-            for r in cur.fetchall()
+            _format_invoice_row(r, include_payer_pii=True) for r in cur.fetchall()
         ]
 
-        # 3. Завантажуємо 30 проводок подвійної бухгалтерії й інваріант 0.00
-        cur.execute(
-            """
-            SELECT
-                le.id, le.tx_group_id, le.entry_type, le.amount, le.signed_amount,
-                le.balance_after, le.description, le.created_at,
-                a.owner_name, a.account_type
-            FROM ledger_entries le
-            JOIN accounts a ON a.id = le.account_id
-            WHERE a.account_type IN ('customer', 'merchant')
-            ORDER BY le.id DESC
-            LIMIT 30
-            """
-        )
+        # 5. Завантажуємо проводки подвійної бухгалтерії у межах доступу
+        if is_staff:
+            cur.execute(
+                """
+                SELECT
+                    le.id, le.tx_group_id, le.entry_type, le.amount, le.signed_amount,
+                    le.balance_after, le.description, le.created_at,
+                    a.owner_name, a.account_type
+                FROM ledger_entries le
+                JOIN accounts a ON a.id = le.account_id
+                WHERE a.account_type IN ('customer', 'merchant')
+                ORDER BY le.id DESC
+                LIMIT 30
+                """
+            )
+        else:
+            cur.execute(
+                """
+                SELECT
+                    le.id, le.tx_group_id, le.entry_type, le.amount, le.signed_amount,
+                    le.balance_after, le.description, le.created_at,
+                    a.owner_name, a.account_type
+                FROM ledger_entries le
+                JOIN accounts a ON a.id = le.account_id
+                WHERE a.user_id = %s
+                ORDER BY le.id DESC
+                LIMIT 30
+                """,
+                (current_user["id"],),
+            )
         ledger = [
             {
                 "id": r["id"],
@@ -941,36 +1785,35 @@ def get_bank_dashboard() -> dict:
             for r in cur.fetchall()
         ]
 
-        cur.execute(
-            "SELECT COALESCE(SUM(signed_amount), 0) AS ledger_sum FROM ledger_entries"
-        )
-        ledger_checksum = money_float(cur.fetchone()["ledger_sum"])
-
-        # 4. Завантажуємо останні 15 HMAC-вебхуків
-        cur.execute(
-            """
-            SELECT id, invoice_id, event_type, target_url, http_status,
-                   attempts, signature, created_at
-            FROM webhook_deliveries
-            ORDER BY id DESC
-            LIMIT 15
-            """
-        )
-        webhooks = [
-            {
-                "id": r["id"],
-                "invoice_id": str(r["invoice_id"]),
-                "event_type": r["event_type"],
-                "target_url": r["target_url"],
-                "http_status": r["http_status"],
-                "attempts": r["attempts"],
-                "signature_preview": f"{r['signature'][:20]}...",
-                "created_at": r["created_at"].isoformat(),
-            }
-            for r in cur.fetchall()
-        ]
+        # 6. Внутрішній журнал HMAC-вебхуків доступний лише admin/operator
+        webhooks: list[dict[str, Any]] = []
+        if is_staff:
+            cur.execute(
+                """
+                SELECT id, invoice_id, event_type, target_url, http_status,
+                       attempts, signature, created_at
+                FROM webhook_deliveries
+                ORDER BY id DESC
+                LIMIT 15
+                """
+            )
+            webhooks = [
+                {
+                    "id": r["id"],
+                    "invoice_id": str(r["invoice_id"]),
+                    "event_type": r["event_type"],
+                    "target_url": r["target_url"],
+                    "http_status": r["http_status"],
+                    "attempts": r["attempts"],
+                    "signature_preview": f"{r['signature'][:20]}...",
+                    "created_at": r["created_at"].isoformat(),
+                }
+                for r in cur.fetchall()
+            ]
 
     return {
+        "scope": "admin" if is_staff else "customer",
+        "current_user": user_profile,
         "accounts": accounts,
         "invoices": invoices,
         "ledger": ledger,
@@ -980,10 +1823,68 @@ def get_bank_dashboard() -> dict:
     }
 
 
-def get_recent_events(since_id: int = 0, latest_only: bool = False) -> dict:
-    """Повернути свіжі клієнтські події ledger_entries і курсор latest_id для macOS."""
+def get_recent_events(
+    since_id: int = 0,
+    latest_only: bool = False,
+    *,
+    current_user: dict[str, Any] | None = None,
+    merchant: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Повернути свіжі фінансові події ledger_entries (staff або X-Merchant-Key)."""
+    # 1. Перевіряємо права доступу до потоку подій банку
+    if merchant is None:
+        if current_user is None:
+            raise BankError(
+                "Потрібна автентифікація admin/operator або X-Merchant-Key",
+                401,
+            )
+        if current_user["role"] not in ("admin", "operator"):
+            raise BankError(
+                "Доступ до потоку подій дозволено лише персоналу банку",
+                403,
+            )
+
     with get_bank_connection() as conn, conn.cursor() as cur:
-        # 1. Визначаємо актуальний максимальний id клієнтських проводок
+        # 2. Для мерчанта повертаємо лише події його розрахункового рахунку (без PII)
+        if merchant is not None:
+            cur.execute(
+                """
+                SELECT COALESCE(MAX(le.id), 0) AS latest_id
+                FROM ledger_entries le
+                WHERE le.account_id = %s
+                """,
+                (merchant["settlement_account_id"],),
+            )
+            latest_id = int(cur.fetchone()["latest_id"])
+            if latest_only:
+                return {"events": [], "latest_id": latest_id}
+
+            cur.execute(
+                """
+                SELECT
+                    le.id, le.entry_type, le.amount, le.balance_after,
+                    le.invoice_id, le.created_at
+                FROM ledger_entries le
+                WHERE le.account_id = %s AND le.id > %s
+                ORDER BY le.id ASC
+                LIMIT 20
+                """,
+                (merchant["settlement_account_id"], since_id),
+            )
+            events = [
+                {
+                    "id": r["id"],
+                    "entry_type": r["entry_type"],
+                    "amount": money_float(r["amount"]),
+                    "balance_after": money_float(r["balance_after"]),
+                    "invoice_id": str(r["invoice_id"]) if r["invoice_id"] else None,
+                    "created_at": r["created_at"].isoformat(),
+                }
+                for r in cur.fetchall()
+            ]
+            return {"events": events, "latest_id": latest_id}
+
+        # 3. Для admin/operator повертаємо клієнтські події для macOS-сповіщень
         cur.execute(
             """
             SELECT COALESCE(MAX(le.id), 0) AS latest_id
@@ -996,7 +1897,6 @@ def get_recent_events(since_id: int = 0, latest_only: bool = False) -> dict:
         if latest_only:
             return {"events": [], "latest_id": latest_id}
 
-        # 2. Завантажуємо нові клієнтські проводки після since_id
         cur.execute(
             """
             SELECT
