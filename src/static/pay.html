@@ -1,9 +1,16 @@
 <!DOCTYPE html>
-<html lang="uk">
+<html lang="uk" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>CORPUS BANK · Оплата рахунку</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@400;500;600&family=Inter:wght@400;500;600&display=swap"
+    />
+    <link rel="stylesheet" href="/static/tokens.css" />
     <link rel="stylesheet" href="/static/bank.css" />
   </head>
   <body data-page="pay">
@@ -12,18 +19,31 @@
         <span class="bank-mark">CB</span>
         <div>
           <div class="bank-title">CORPUS BANK · PAY</div>
-          <div class="bank-subtitle">ЗАХИЩЕНИЙ ХОСТИНГ ОПЛАТИ · HMAC-SHA256 WEBHOOK</div>
+          <div class="bank-subtitle">ЗАХИЩЕНИЙ ХОСТИНГ ОПЛАТИ · HMAC-SHA256</div>
         </div>
       </div>
       <div class="bank-header__actions">
+        <button
+          type="button"
+          id="btn-theme-toggle"
+          class="bank-btn bank-btn--subtle bank-btn--icon"
+          aria-label="Перемкнути тему інтерфейсу"
+          title="Перемкнути тему (CENERE Dark / Latte Light)"
+        ></button>
+        <button
+          type="button"
+          id="btn-enable-push"
+          class="bank-btn bank-btn--subtle bank-btn--icon"
+          aria-label="Сповіщення macOS"
+          title="Увімкнути сповіщення macOS"
+        ></button>
         <span id="bank-user-badge" class="bank-pill bank-pill--user is-hidden"></span>
-        <button type="button" id="btn-enable-push" class="bank-btn bank-btn--subtle">
-          Сповіщення macOS
-        </button>
-        <button type="button" id="btn-logout-bank" class="bank-btn bank-btn--danger is-hidden">
-          Вийти
-        </button>
-        <a href="/" class="bank-btn bank-btn--subtle">Кабінет банку ↗</a>
+        <button
+          type="button"
+          id="btn-logout-bank"
+          class="bank-btn bank-btn--danger bank-btn--sm is-hidden"
+        ></button>
+        <a id="link-bank-cabinet" href="/" class="bank-btn bank-btn--subtle bank-btn--sm"></a>
       </div>
     </header>
 
@@ -33,7 +53,7 @@
       </section>
     </main>
 
-    <div id="bank-toast" class="bank-toast is-hidden" role="status"></div>
+    <div id="bank-toast" class="bank-toast is-hidden" role="status" aria-live="polite"></div>
     <script type="module" src="/static/bank.js"></script>
   </body>
 </html>

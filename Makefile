@@ -29,7 +29,9 @@ alembic-stamp: ## Зафіксувати поточну схему bank_db на 
 lint: ## Перевірити стиль і форматування коду через ruff та синтаксис JS
 	uv run ruff check
 	uv run ruff format --check
-	node --check src/static/bank.js
+	@for f in src/static/bank.js src/static/icons.js; do \
+		node --check "$$f" || exit 1; \
+	done
 
 format: ## Автоматично виправити імпорти та відформатувати код через ruff
 	uv run ruff check --fix

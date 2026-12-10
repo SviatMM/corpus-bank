@@ -3,6 +3,7 @@
 import contextlib
 import logging
 import queue
+import re
 import threading
 import time
 import uuid
@@ -14,8 +15,15 @@ import psycopg
 from psycopg import pq, sql
 from psycopg.rows import dict_row
 
+import config as bank_config
 from config import bank_settings
 from crypto import hash_password
+from logging_setup import (
+    SLOW_SQL_THRESHOLD_MS,
+    get_request_id,
+    is_sql_info_suppressed,
+    record_sql_query,
+)
 
 try:
     from psycopg_pool import ConnectionPool as _PsycopgConnectionPool
@@ -25,6 +33,32 @@ except ImportError:
 SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 sql_logger = logging.getLogger("corpus.bank.sql")
 DB_SESSION_OPTIONS = "-c lock_timeout=5000 -c statement_timeout=15000"
+
+_SQL_LITERAL_RE = re.compile(r"Literal\([^)]*\)")
+_SQL_PASSWORD_RE = re.compile(r"(?i)(\bPASSWORD\s+)'(?:''|[^'])*'")
+
+
+def _redact_composed(node: Any) -> Any:
+    """Замінити вузли psycopg.sql.Literal на безпечний маркер [REDACTED]."""
+    if isinstance(node, sql.Literal):
+        return sql.SQL("[REDACTED]")
+    if isinstance(node, sql.Composed):
+        return sql.Composed([_redact_composed(part) for part in node])
+    return node
+
+
+def _sanitize_sql_for_log(query: Any) -> str:
+    """Нормалізувати SQL і замаскувати Literal/PASSWORD перед записом у лог."""
+    if isinstance(query, bytes):
+        raw_str = query.decode("utf-8", errors="replace")
+    else:
+        raw_str = str(_redact_composed(query))
+    compact = " ".join(raw_str.split())
+    redacted = _SQL_LITERAL_RE.sub("Literal([REDACTED])", compact)
+    redacted = _SQL_PASSWORD_RE.sub(r"\1'[REDACTED]'", redacted)
+    if len(redacted) > 180:
+        return f"{redacted[:177]}..."
+    return redacted
 
 
 class BankTracingCursor(psycopg.Cursor[Any]):
@@ -38,17 +72,42 @@ class BankTracingCursor(psycopg.Cursor[Any]):
         prepare: bool | None = None,
         binary: bool | None = None,
     ) -> Self:
-        """Виконати SQL-запит у bank_db і залогувати шаблон та тривалість."""
-        # 1. Виконуємо запит і заміряємо час у мілісекундах
+        """Виконати SQL у bank_db, оновити метрики запиту й залогувати slow SQL."""
+        # 1. Виконуємо запит, заміряємо час у мс і оновлюємо ContextVar-лічильники
         started = time.perf_counter()
         result = super().execute(query, params, prepare=prepare, binary=binary)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
+        record_sql_query(elapsed_ms)
 
-        # 2. Стискаємо SQL без параметрів (нуль витоку ключів чи ПІБ)
-        sql_text = " ".join(str(query).split())
-        if len(sql_text) > 180:
-            sql_text = f"{sql_text[:177]}..."
-        sql_logger.info("[BANK SQL] %.1fms | %s", elapsed_ms, sql_text)
+        # 2. Визначаємо, чи потрібно писати рядок у журнал (slow SQL або LOG_SQL=1)
+        is_slow = elapsed_ms > SLOW_SQL_THRESHOLD_MS
+        should_log_info = (
+            bank_config.bank_settings.log_sql and not is_sql_info_suppressed()
+        )
+        if not is_slow and not should_log_info:
+            return result
+
+        # 3. Стискаємо SQL без параметрів і маскуємо Literal/PASSWORD
+        sql_text = _sanitize_sql_for_log(query)
+        req_id = get_request_id()
+        req_tag = f" [req={req_id}]" if req_id else ""
+
+        if is_slow:
+            sql_logger.warning(
+                "[BANK SLOW SQL]%s %.1fms | %s",
+                req_tag,
+                elapsed_ms,
+                sql_text,
+                extra={"elapsed_ms": round(elapsed_ms, 2)},
+            )
+        else:
+            sql_logger.info(
+                "[BANK SQL]%s %.1fms | %s",
+                req_tag,
+                elapsed_ms,
+                sql_text,
+                extra={"elapsed_ms": round(elapsed_ms, 2)},
+            )
         return result
 
 
@@ -212,15 +271,13 @@ _bank_pool: _PoolProtocol | None = None
 
 
 def _build_connect_kwargs() -> dict[str, Any]:
-    """Сформувати параметри підключення psycopg із lock/statement таймаутами."""
-    # 1. Завжди задаємо row_factory=dict_row та жорсткі таймаути PostgreSQL
-    kwargs: dict[str, Any] = {
+    """Сформувати параметри підключення psycopg із таймаутами й трасуванням SQL."""
+    # 1. Завжди вмикаємо BankTracingCursor для sql_count і slow SQL warning
+    return {
         "row_factory": dict_row,
         "options": DB_SESSION_OPTIONS,
+        "cursor_factory": BankTracingCursor,
     }
-    if bank_settings.log_sql:
-        kwargs["cursor_factory"] = BankTracingCursor
-    return kwargs
 
 
 def _get_pool() -> _PoolProtocol:

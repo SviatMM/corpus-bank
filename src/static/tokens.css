@@ -1,0 +1,187 @@
+/* ==========================================================================
+   CORPUS BANK · Unified CENERE Dark (Default) & Warm Latte Light Tokens
+   Canonical Design System (0px Architectural Geometry · Zero Neon)
+   ========================================================================== */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surfaces (CENERE Coffee-Espresso Dark) */
+  --bg-canvas: #121110;
+  --bg-subtle: #171513;
+  --surface: #1c1917;
+  --surface-elevated: #231f1c;
+  --surface-hover: #211d1a;
+  --header-bg: rgba(18, 17, 16, 0.94);
+  --scrim: rgba(8, 7, 6, 0.76);
+
+  /* Ink */
+  --ink-primary: #eae1d3;
+  --ink-secondary: #bdb3a4;
+  --ink-muted: #847b6f;
+  --ink-inverse: #121110;
+
+  /* Brand & Architectural Accents */
+  --accent: #e6ddd0;
+  --accent-hover: #d3c6b4;
+  --accent-rust: #9a5236;
+  --accent-rust-hover: #b36243;
+  --accent-bronze: #c78b4b;
+
+  /* Hairlines */
+  --hairline: #2c2824;
+  --hairline-strong: #474038;
+  --hairline-active: #e6ddd0;
+
+  /* Archival Earth Status Tokens (Zero Neon, WCAG AA) */
+  --status-pos-ink: #89a87a;
+  --status-pos-bg: #171f14;
+  --status-pos-border: #2c3d25;
+
+  --status-warn-ink: #d19a5a;
+  --status-warn-bg: #251c12;
+  --status-warn-border: #47351e;
+
+  --status-danger-ink: #d96b52;
+  --status-danger-bg: #261411;
+  --status-danger-border: #4d251e;
+
+  --status-bronze-ink: #d4a66a;
+  --status-bronze-bg: #241c13;
+  --status-bronze-border: #4a3a24;
+
+  --status-info-ink: #8ba6be;
+  --status-info-bg: #141c22;
+  --status-info-border: #263643;
+
+  /* Brushed Espresso & Bronze Metallic Virtual Cards */
+  --card-bg-start: #26211d;
+  --card-bg-mid: #1c1917;
+  --card-bg-end: #151311;
+  --card-sheen: rgba(199, 139, 75, 0.08);
+  --card-border: #463a2f;
+  --card-border-hover: #c78b4b;
+  --card-chip-bg: #2a241d;
+  --card-chip-line: #7a6044;
+
+  --card-merchant-start: #1d231a;
+  --card-merchant-end: #141812;
+  --card-merchant-border: #3a4f31;
+
+  --card-frozen-start: #231714;
+  --card-frozen-end: #171110;
+  --card-frozen-border: #5c2e24;
+
+  /* Archival Receipt Paper */
+  --receipt-bg: #f6f2ea;
+  --receipt-ink: #1c1917;
+  --receipt-muted: #5a5248;
+  --receipt-border: #c5baa9;
+
+  /* Toast */
+  --toast-bg: #231f1c;
+  --toast-ink: #eae1d3;
+  --toast-border: #474038;
+
+  /* Typography */
+  --font-serif: "Cormorant Garamond", Georgia, "Times New Roman", serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+
+  /* Geometry, Layout & Motion */
+  --radius-none: 0px;
+  --radius-badge: 2px;
+  --header-height: 64px;
+  --container-max: 1320px;
+  --pay-max: 460px;
+  --ease-editorial: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 160ms;
+  --dur-base: 280ms;
+
+  /* Z-index Tiers */
+  --z-header: 30;
+  --z-modal: 50;
+  --z-toast: 70;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surfaces (Warm Parchment / Latte Light) */
+  --bg-canvas: #f5f1ea;
+  --bg-subtle: #ece6dc;
+  --surface: #fbf9f5;
+  --surface-elevated: #ffffff;
+  --surface-hover: #f2ece2;
+  --header-bg: rgba(245, 241, 234, 0.94);
+  --scrim: rgba(28, 25, 23, 0.54);
+
+  /* Ink */
+  --ink-primary: #1c1917;
+  --ink-secondary: #4c463e;
+  --ink-muted: #746c62;
+  --ink-inverse: #f5f1ea;
+
+  /* Brand & Architectural Accents */
+  --accent: #1c1917;
+  --accent-hover: #35302b;
+  --accent-rust: #8f482d;
+  --accent-rust-hover: #733821;
+  --accent-bronze: #845a23;
+
+  /* Hairlines */
+  --hairline: #ddd5c8;
+  --hairline-strong: #c5baa9;
+  --hairline-active: #1c1917;
+
+  /* Archival Earth Status Tokens (Light Latte, WCAG AA) */
+  --status-pos-ink: #235c3d;
+  --status-pos-bg: #e6f1e9;
+  --status-pos-border: #b9d8c3;
+
+  --status-warn-ink: #94521e;
+  --status-warn-bg: #f8efe4;
+  --status-warn-border: #e3c5a6;
+
+  --status-danger-ink: #9f3229;
+  --status-danger-bg: #faeae8;
+  --status-danger-border: #e6b9b4;
+
+  --status-bronze-ink: #845a23;
+  --status-bronze-bg: #f5ecdc;
+  --status-bronze-border: #dec7a1;
+
+  --status-info-ink: #2b557a;
+  --status-info-bg: #e8f0f7;
+  --status-info-border: #bdd0e2;
+
+  /* Brushed Warm Parchment & Bronze Metallic Virtual Cards */
+  --card-bg-start: #ffffff;
+  --card-bg-mid: #f9f6f0;
+  --card-bg-end: #efe8dc;
+  --card-sheen: rgba(143, 72, 45, 0.05);
+  --card-border: #cfc4b2;
+  --card-border-hover: #8f482d;
+  --card-chip-bg: #ebe2d3;
+  --card-chip-line: #a69278;
+
+  --card-merchant-start: #f5faf6;
+  --card-merchant-end: #e9f2ec;
+  --card-merchant-border: #aecbb8;
+
+  --card-frozen-start: #fdf7f6;
+  --card-frozen-end: #f7eae8;
+  --card-frozen-border: #e0aba5;
+
+  /* Archival Receipt Paper */
+  --receipt-bg: #ffffff;
+  --receipt-ink: #1c1917;
+  --receipt-muted: #5a5248;
+  --receipt-border: #c5baa9;
+
+  /* Toast */
+  --toast-bg: #1c1917;
+  --toast-ink: #f5f1ea;
+  --toast-border: #3a342e;
+}

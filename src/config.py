@@ -56,6 +56,8 @@ class BankSettings:
     bank_admin_email: str
     bank_admin_password: str
     allowed_return_hosts: tuple[str, ...]
+    log_http: bool = True
+    log_format: str = "pretty"
 
 
 def load_bank_settings() -> BankSettings:
@@ -103,6 +105,8 @@ def load_bank_settings() -> BankSettings:
     )
 
     # 4. Повертаємо незмінний об'єкт конфігурації банку
+    raw_log_format = os.getenv("LOG_FORMAT", "pretty").strip().lower()
+    log_format = "json" if raw_log_format == "json" else "pretty"
     return BankSettings(
         app_env=app_env,
         database_url=os.getenv(
@@ -122,6 +126,8 @@ def load_bank_settings() -> BankSettings:
         bank_admin_email=bank_admin_email,
         bank_admin_password=bank_admin_password,
         allowed_return_hosts=allowed_return_hosts,
+        log_http=_parse_bool(os.getenv("LOG_HTTP", "1"), default=True),
+        log_format=log_format,
     )
 
 

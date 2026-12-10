@@ -1,9 +1,16 @@
 <!DOCTYPE html>
-<html lang="uk">
+<html lang="uk" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>CORPUS BANK · Віртуальний банк та Еквайринг</title>
+    <title>CORPUS BANK · Приватний Еквайринг та Подвійна Бухгалтерія</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@400;500;600&family=Inter:wght@400;500;600&display=swap"
+    />
+    <link rel="stylesheet" href="/static/tokens.css" />
     <link rel="stylesheet" href="/static/bank.css" />
   </head>
   <body data-page="dashboard">
@@ -12,67 +19,216 @@
         <span class="bank-mark">CB</span>
         <div>
           <div class="bank-title">CORPUS BANK</div>
-          <div class="bank-subtitle">НЕЗАЛЕЖНИЙ ФІНТЕХ-СЕРВІС · BANK_DB · DOUBLE-ENTRY LEDGER</div>
+          <div class="bank-subtitle">PRIVATE ATELIER LEDGER · BANK_DB</div>
         </div>
       </div>
+
+      <nav
+        id="bank-workspace-nav"
+        class="bank-nav is-hidden"
+        role="tablist"
+        aria-label="Розділи кабінету CORPUS BANK"
+      >
+        <button
+          type="button"
+          class="bank-nav__tab is-active"
+          role="tab"
+          aria-selected="true"
+          data-workspace-tab="overview"
+        ></button>
+        <button
+          type="button"
+          class="bank-nav__tab"
+          role="tab"
+          aria-selected="false"
+          data-workspace-tab="invoices"
+        ></button>
+        <button
+          type="button"
+          class="bank-nav__tab"
+          role="tab"
+          aria-selected="false"
+          data-workspace-tab="ledger"
+        ></button>
+        <button
+          type="button"
+          id="tab-webhooks-btn"
+          class="bank-nav__tab is-hidden"
+          role="tab"
+          aria-selected="false"
+          data-workspace-tab="webhooks"
+        ></button>
+      </nav>
+
       <div class="bank-header__actions">
+        <button
+          type="button"
+          id="btn-theme-toggle"
+          class="bank-btn bank-btn--subtle bank-btn--icon"
+          aria-label="Перемкнути тему інтерфейсу"
+          title="Перемкнути тему (CENERE Dark / Latte Light)"
+        ></button>
+        <button
+          type="button"
+          id="btn-enable-push"
+          class="bank-btn bank-btn--subtle bank-btn--icon"
+          aria-label="Сповіщення macOS"
+          title="Увімкнути сповіщення macOS"
+        ></button>
+        <button
+          type="button"
+          id="btn-refresh-bank"
+          class="bank-btn bank-btn--subtle bank-btn--icon"
+          aria-label="Оновити дані"
+          title="Оновити дані банку"
+        ></button>
         <span id="bank-user-badge" class="bank-pill bank-pill--user is-hidden"></span>
-        <button type="button" id="btn-enable-push" class="bank-btn bank-btn--subtle">
-          Увімкнути сповіщення macOS
-        </button>
-        <button type="button" id="btn-refresh-bank" class="bank-btn bank-btn--subtle">
-          Оновити
-        </button>
-        <button type="button" id="btn-logout-bank" class="bank-btn bank-btn--danger is-hidden">
-          Вийти
-        </button>
-        <a id="link-back-store" href="/" class="bank-btn bank-btn--primary is-hidden">
-          До магазину CORPUS TERRAE ↗
-        </a>
+        <button
+          type="button"
+          id="btn-logout-bank"
+          class="bank-btn bank-btn--danger bank-btn--sm is-hidden"
+        ></button>
+        <a
+          id="link-back-store"
+          href="/"
+          class="bank-btn bank-btn--primary bank-btn--sm is-hidden"
+        ></a>
       </div>
     </header>
 
     <section id="bank-auth-gate" class="pay-shell is-hidden"></section>
 
     <main id="bank-dashboard-content" class="bank-container is-hidden">
-      <section class="bank-section">
-        <div class="bank-section__head">
-          <h2>Рахунки та віртуальні картки</h2>
-          <span id="ledger-checksum-badge" class="bank-pill">Баланс Ledger: перевірка…</span>
+      <section
+        id="bank-kpi-strip"
+        class="bank-kpi-strip"
+        aria-label="Ключові фінансові показники"
+      ></section>
+
+      <section id="panel-overview" class="bank-panel" role="tabpanel">
+        <div class="bank-section">
+          <div class="bank-section__head">
+            <div>
+              <h2 class="bank-section__title">Рахунки та віртуальні картки</h2>
+              <p class="bank-section__desc">
+                Миттєве копіювання IBAN, керування блокуванням та поповнення з казначейства
+              </p>
+            </div>
+            <span id="ledger-checksum-badge" class="bank-pill">Перевірка балансу…</span>
+          </div>
+          <div id="bank-cards-grid" class="bank-cards-grid"></div>
         </div>
-        <div id="bank-cards-grid" class="bank-cards-grid"></div>
+
+        <div class="bank-section">
+          <div class="bank-section__head">
+            <div>
+              <h2 class="bank-section__title">Останні операції</h2>
+              <p class="bank-section__desc">
+                Свіжі фінансові рухи по клієнтських та розрахункових рахунках
+              </p>
+            </div>
+            <button
+              type="button"
+              id="btn-view-all-ledger"
+              class="bank-btn bank-btn--subtle bank-btn--sm"
+            >
+              Відкрити повний журнал Ledger
+            </button>
+          </div>
+          <div id="bank-recent-activity" class="activity-feed"></div>
+        </div>
       </section>
 
-      <section class="bank-section bank-grid-2">
-        <div>
+      <section id="panel-invoices" class="bank-panel is-hidden" role="tabpanel">
+        <div class="bank-section">
           <div class="bank-section__head">
-            <h2>Останні інвойси та квитанції</h2>
+            <div>
+              <h2 class="bank-section__title">Інвойси та електронні квитанції</h2>
+              <p class="bank-section__desc">
+                Оберіть оплачений інвойс для перегляду або друку архівної квитанції
+              </p>
+            </div>
+            <div id="bank-invoice-filters" class="bank-filter-bar"></div>
           </div>
-          <div id="bank-invoices-list" class="bank-list"></div>
+          <div id="bank-invoices-container"></div>
         </div>
+      </section>
 
-        <div>
+      <section id="panel-ledger" class="bank-panel is-hidden" role="tabpanel">
+        <div class="bank-section">
           <div class="bank-section__head">
-            <h2>Подвійна бухгалтерія (Ledger) та HMAC Webhooks</h2>
+            <div>
+              <h2 class="bank-section__title">Подвійна бухгалтерія (Double-Entry Ledger)</h2>
+              <p class="bank-section__desc">
+                Кожна операція створює збалансовану пару записів із єдиним tx_group_id
+              </p>
+            </div>
           </div>
-          <div class="bank-tabs" role="tablist">
-            <button type="button" class="bank-tab is-active" data-tab="ledger">Проводки (Ledger)</button>
-            <button type="button" id="tab-webhooks-btn" class="bank-tab" data-tab="webhooks">HMAC Webhooks</button>
+          <div id="bank-ledger-verify-bar"></div>
+          <div id="bank-ledger-container"></div>
+        </div>
+      </section>
+
+      <section id="panel-webhooks" class="bank-panel is-hidden" role="tabpanel">
+        <div class="bank-section">
+          <div class="bank-section__head">
+            <div>
+              <h2 class="bank-section__title">Журнал HMAC-SHA256 Webhooks</h2>
+              <p class="bank-section__desc">
+                Аудит доставки підписаних подій Transactional Outbox у CORPUS TERRAE
+              </p>
+            </div>
           </div>
-          <div id="bank-ledger-list" class="bank-list"></div>
-          <div id="bank-webhooks-list" class="bank-list is-hidden"></div>
+          <div id="bank-webhooks-container"></div>
         </div>
       </section>
     </main>
 
-    <div id="receipt-modal" class="bank-modal is-hidden" role="dialog" aria-modal="true">
+    <div
+      id="receipt-modal"
+      class="bank-modal is-hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Електронна квитанція"
+    >
       <div class="bank-modal__backdrop" id="receipt-modal-backdrop"></div>
       <div class="bank-modal__card">
+        <div class="bank-modal__head">
+          <h3 class="bank-modal__title">Електронна квитанція</h3>
+          <button
+            type="button"
+            id="btn-close-receipt-modal"
+            class="bank-btn bank-btn--subtle bank-btn--icon"
+            aria-label="Закрити квитанцію"
+          ></button>
+        </div>
         <div id="receipt-modal-body"></div>
       </div>
     </div>
 
-    <div id="bank-toast" class="bank-toast is-hidden" role="status"></div>
+    <div
+      id="topup-modal"
+      class="bank-modal is-hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Поповнення рахунку"
+    >
+      <div class="bank-modal__backdrop" id="topup-modal-backdrop"></div>
+      <div class="bank-modal__card">
+        <div class="bank-modal__head">
+          <h3 class="bank-modal__title">Поповнення з казначейства</h3>
+          <button
+            type="button"
+            id="btn-close-topup-modal"
+            class="bank-btn bank-btn--subtle bank-btn--icon"
+            aria-label="Закрити вікно поповнення"
+          ></button>
+        </div>
+        <div id="topup-modal-body"></div>
+      </div>
+    </div>
+
+    <div id="bank-toast" class="bank-toast is-hidden" role="status" aria-live="polite"></div>
     <script type="module" src="/static/bank.js"></script>
   </body>
 </html>

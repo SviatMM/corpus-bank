@@ -10,6 +10,7 @@ from typing import Any
 
 from config import bank_settings
 from db import close_bank_pool, get_bank_connection
+from logging_setup import configure_logging, get_request_id
 from service import send_signed_webhook_http
 
 logger = logging.getLogger("corpus.bank.outbox_worker")
@@ -41,7 +42,8 @@ def write_heartbeat(path: str | Path | None = None) -> Path:
 
 
 def _default_dispatch(job: dict[str, Any]) -> dict[str, Any]:
-    """Надіслати подію Outbox через Timestamp-HMAC HTTP POST без системного проксі."""
+    """Надіслати подію Outbox через Timestamp-HMAC HTTP POST із X-Request-ID."""
+    req_id = get_request_id() or f"outbox-{str(job['event_id'])[:12]}"
     return send_signed_webhook_http(
         event_id=job["event_id"],
         event_type=job["event_type"],
@@ -49,6 +51,7 @@ def _default_dispatch(job: dict[str, Any]) -> dict[str, Any]:
         webhook_secret=job["webhook_secret"],
         payload=job["payload"],
         timeout=3.0,
+        request_id=req_id,
     )
 
 
@@ -251,12 +254,8 @@ def relay_once(
 
 def main() -> None:
     """Запустити безперервний цикл фонової доставки bank_outbox_events."""
-    # 1. Налаштовуємо логування, сигнали завершення і стартовий heartbeat
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(message)s",
-        datefmt="%H:%M:%S",
-    )
+    # 1. Налаштовуємо структуроване логування, сигнали завершення і стартовий heartbeat
+    configure_logging(bank_settings.log_format)
     signal.signal(signal.SIGTERM, _handle_stop_signal)
     signal.signal(signal.SIGINT, _handle_stop_signal)
 

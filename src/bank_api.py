@@ -19,6 +19,12 @@ from fastapi.staticfiles import StaticFiles
 import config as bank_config
 import service as bank_service
 from db import check_bank_db, close_bank_pool, init_bank_db
+from logging_setup import (
+    begin_request_context,
+    configure_logging,
+    end_request_context,
+    install_health_check_filter,
+)
 from schemas import (
     AuthLoginResponse,
     AuthMeResponse,
@@ -60,12 +66,7 @@ SESSION_COOKIE_NAME = "corpus_bank_session"
 _SAFE_REQUEST_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
 http_logger = logging.getLogger("corpus.bank.http")
 
-if bank_config.bank_settings.log_sql:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(message)s",
-        datefmt="%H:%M:%S",
-    )
+configure_logging(bank_config.bank_settings.log_format)
 
 
 def _resolve_request_id(raw_value: str | None) -> str:
@@ -126,14 +127,17 @@ def _allowed_cors_origins(settings: bank_config.BankSettings) -> list[str]:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Ініціалізувати bank_db у threadpool (за потреби) та закрити пул на виході."""
-    # 1. Виконуємо стартовий DDL/сідінг у threadpool, якщо не задано SKIP_STARTUP_DDL
+    """Ініціалізувати фільтр логів, bank_db у threadpool та закрити пул на виході."""
+    # 1. Гарантуємо приглушення шуму /api/v1/health 200 у uvicorn.access
+    install_health_check_filter()
+
+    # 2. Виконуємо стартовий DDL/сідінг у threadpool, якщо не задано SKIP_STARTUP_DDL
     if not bank_config.bank_settings.skip_startup_ddl:
         await run_in_threadpool(init_bank_db)
     try:
         yield
     finally:
-        # 2. Звільняємо пул з'єднань bank_db при коректному завершенні процесу
+        # 3. Звільняємо пул з'єднань bank_db при коректному завершенні процесу
         await run_in_threadpool(close_bank_pool)
 
 
@@ -170,32 +174,51 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
 
     @application.middleware("http")
     async def bank_headers_and_logging(request: Request, call_next: Any) -> Any:
-        """Прокинути X-Request-ID, додати заголовки безпеки й залогувати запит."""
-        # 1. Визначаємо безпечний X-Request-ID для кореляції запиту й логів
+        """Прокинути X-Request-ID, порахувати SQL і додати заголовки безпеки."""
+        # 1. Визначаємо безпечний X-Request-ID і відкриваємо ContextVar-контекст запиту
         request_id = _resolve_request_id(request.headers.get("x-request-id"))
         request.state.request_id = request_id
+        path = request.url.path
+        ctx_token = begin_request_context(
+            request_id,
+            suppress_sql_info=(path == "/api/v1/health"),
+        )
 
         started = time.perf_counter()
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        finally:
+            sql_count, sql_total_ms = end_request_context(ctx_token)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
 
-        # 2. Логуємо API-запити з X-Request-ID та тривалістю виконання
-        path = request.url.path
+        # 2. Логуємо API-запити з X-Request-ID, часом і SQL-метриками (без /health 200)
+        is_ok_health = path == "/api/v1/health" and response.status_code == 200
         if (
-            bank_config.bank_settings.log_sql
+            bank_config.bank_settings.log_http
             and path.startswith("/api/")
-            and path != "/api/v1/health"
+            and not is_ok_health
         ):
             http_logger.info(
-                "[BANK HTTP] [%s] %s %s -> %s (%.1fms)",
+                "[BANK HTTP] [req=%s] %s %s -> %s (%.1fms | sql=%d | %.1fms)",
                 request_id,
                 request.method,
                 path,
                 response.status_code,
                 elapsed_ms,
+                sql_count,
+                sql_total_ms,
+                extra={
+                    "request_id": request_id,
+                    "method": request.method,
+                    "path": path,
+                    "status_code": response.status_code,
+                    "elapsed_ms": round(elapsed_ms, 2),
+                    "sql_count": sql_count,
+                    "sql_ms": round(sql_total_ms, 2),
+                },
             )
 
-        # 3. Додаємо X-Request-ID та обов'язкові заголовки безпеки (вкл. HSTS у prod)
+        # 3. Додаємо X-Request-ID і заголовки безпеки (вкл. Google Fonts і HSTS)
         response.headers["X-Request-ID"] = request_id
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
@@ -206,9 +229,9 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
             "Content-Security-Policy",
             "default-src 'self'; "
             "script-src 'self'; "
-            "style-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
             "img-src 'self' data:; "
-            "font-src 'self'; "
+            "font-src 'self' https://fonts.gstatic.com; "
             "connect-src 'self'; "
             "frame-ancestors 'none'; "
             "base-uri 'self'; "

@@ -24,6 +24,7 @@ from crypto import (
     verify_secret_equal,
 )
 from db import get_bank_connection, money_float
+from logging_setup import get_request_id
 
 logger = logging.getLogger("corpus.bank.service")
 
@@ -195,6 +196,7 @@ def send_signed_webhook_http(
     webhook_secret: str,
     payload: dict[str, Any],
     timeout: float = 3.0,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
     """Виконати одну швидку HTTP-доставку підписаного Timestamp-HMAC вебхука."""
     # 1. Валідуємо схему http/https, серіалізуємо JSON і підписуємо Timestamp-HMAC
@@ -216,17 +218,22 @@ def send_signed_webhook_http(
     signature = sign_webhook_payload(raw_body, timestamp, webhook_secret)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+    req_headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "X-Corpus-Bank-Signature": signature,
+        "X-Corpus-Bank-Event": event_type,
+        "X-Corpus-Bank-Timestamp": timestamp,
+        "X-Corpus-Bank-Event-Id": event_id,
+    }
+    effective_request_id = request_id or get_request_id()
+    if effective_request_id:
+        req_headers["X-Request-ID"] = effective_request_id
+
     req = urllib.request.Request(
         target_url,
         data=raw_body,
         method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "X-Corpus-Bank-Signature": signature,
-            "X-Corpus-Bank-Event": event_type,
-            "X-Corpus-Bank-Timestamp": timestamp,
-            "X-Corpus-Bank-Event-Id": event_id,
-        },
+        headers=req_headers,
     )
 
     # 2. Робимо єдину швидку спробу доставки без блокуючих sleep у HTTP-воркері
