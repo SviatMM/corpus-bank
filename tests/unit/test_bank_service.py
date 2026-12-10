@@ -1,19 +1,26 @@
 """Автономні юніт-тести мікросервісу CORPUS BANK: криптографія, HMAC, DTO й конфіг."""
 
 import asyncio
+import re
 import time
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
+import bank_api
+import schemas
 from bank_api import (
+    BankLoginRequest,
     CreateInvoiceRequest,
     FreezeCardRequest,
     LoginRequest,
     PayInvoiceRequest,
     RefundInvoiceRequest,
     TopupAccountRequest,
+    _resolve_request_id,
+    app,
     create_app,
 )
 from config import BankSettings, load_bank_settings
@@ -229,3 +236,139 @@ def test_production_app_disables_openapi_docs_and_sets_hsts() -> None:
     asyncio.run(_run())
     assert status_code == 404
     assert "max-age=" in resp_headers.get("strict-transport-security", "")
+
+
+def test_schemas_module_owns_dtos_and_bank_api_reexports() -> None:
+    """Модуль src/schemas.py володіє всіма DTO, а bank_api.py лише реекспортує їх."""
+    # 1. Перевіряємо, що всі request DTO визначено виключно в schemas.py
+    assert LoginRequest is BankLoginRequest
+    request_models = (
+        BankLoginRequest,
+        CreateInvoiceRequest,
+        PayInvoiceRequest,
+        RefundInvoiceRequest,
+        TopupAccountRequest,
+        FreezeCardRequest,
+    )
+    for model_cls in request_models:
+        assert model_cls.__module__ == "schemas"
+        assert getattr(schemas, model_cls.__name__) is model_cls
+        assert getattr(bank_api, model_cls.__name__) is model_cls
+
+    # 2. Перевіряємо наявність усіх response DTO в schemas.py
+    expected_response_models = (
+        "HealthResponse",
+        "BankUserOut",
+        "AuthLoginResponse",
+        "AuthMeResponse",
+        "LogoutResponse",
+        "InvoiceCreatedResponse",
+        "InvoiceDetailsResponse",
+        "PayInvoiceResponse",
+        "RefundInvoiceResponse",
+        "TopupAccountResponse",
+        "FreezeCardResponse",
+        "RecentEventsResponse",
+        "DashboardResponse",
+    )
+    for name in expected_response_models:
+        cls = getattr(schemas, name)
+        assert cls.__module__ == "schemas"
+
+    # 3. У src/bank_api.py не залишилось inline-оголошень BaseModel
+    bank_api_source = (
+        Path(__file__).resolve().parents[2] / "src" / "bank_api.py"
+    ).read_text(encoding="utf-8")
+    assert "(BaseModel)" not in bank_api_source
+
+
+def test_resolve_request_id_echo_sanitization_and_generation() -> None:
+    """_resolve_request_id ехо-повертає безпечний ID і замінює невалідні на 16-hex."""
+    # 1. Валідні ASCII-ідентифікатори (<= 64 символи) повертаються без змін
+    assert _resolve_request_id("req-2026_abcDEF09") == "req-2026_abcDEF09"
+    max_len_id = "A" * 64
+    assert _resolve_request_id(max_len_id) == max_len_id
+
+    # 2. Відсутні, задовгі або небезпечні значення замінюються на 16-hex UUID
+    unsafe_values = [
+        None,
+        "",
+        "a" * 65,
+        "has space",
+        "crlf\r\nX-Evil: 1",
+        "trailing\n",
+        "кирилиця-123",
+        "bad/slash",
+    ]
+    for raw in unsafe_values:
+        generated = _resolve_request_id(raw)
+        assert re.fullmatch(r"[0-9a-f]{16}", generated) is not None
+        assert generated != raw
+
+
+def test_openapi_schema_has_typed_response_models_for_all_json_routes() -> None:
+    """OpenAPI-схема підтверджує типізовані response_model на всіх JSON-маршрутах."""
+    # 1. Будуємо OpenAPI-специфікацію dev-додатку та звіряємо кожен /api/v1/* маршрут
+    spec = app.openapi()
+    paths = spec["paths"]
+    expected_refs = {
+        ("/api/v1/health", "get", "200"): "#/components/schemas/HealthResponse",
+        ("/api/v1/auth/login", "post", "200"): "#/components/schemas/AuthLoginResponse",
+        ("/api/v1/auth/me", "get", "200"): "#/components/schemas/AuthMeResponse",
+        ("/api/v1/auth/logout", "post", "200"): "#/components/schemas/LogoutResponse",
+        ("/api/v1/dashboard", "get", "200"): "#/components/schemas/DashboardResponse",
+        (
+            "/api/v1/invoices",
+            "post",
+            "201",
+        ): "#/components/schemas/InvoiceCreatedResponse",
+        (
+            "/api/v1/invoices/{invoice_id}",
+            "get",
+            "200",
+        ): "#/components/schemas/InvoiceDetailsResponse",
+        (
+            "/api/v1/invoices/{invoice_id}/pay",
+            "post",
+            "200",
+        ): "#/components/schemas/PayInvoiceResponse",
+        (
+            "/api/v1/invoices/{invoice_id}/refund",
+            "post",
+            "200",
+        ): "#/components/schemas/RefundInvoiceResponse",
+        (
+            "/api/v1/accounts/{account_id}/topup",
+            "post",
+            "200",
+        ): "#/components/schemas/TopupAccountResponse",
+        (
+            "/api/v1/cards/{card_id}/freeze",
+            "patch",
+            "200",
+        ): "#/components/schemas/FreezeCardResponse",
+        (
+            "/api/v1/events/recent",
+            "get",
+            "200",
+        ): "#/components/schemas/RecentEventsResponse",
+    }
+
+    # 2. Жоден /api/v1/* маршрут не може залишитись без перевіреної типізованої схеми
+    discovered_api_ops = {
+        (path, method)
+        for path, methods in paths.items()
+        if path.startswith("/api/v1/")
+        for method in methods
+    }
+    expected_api_ops = {(p, m) for p, m, _code in expected_refs}
+    assert discovered_api_ops == expected_api_ops
+
+    for (path, method, status_str), expected_ref in expected_refs.items():
+        schema_obj = paths[path][method]["responses"][status_str]["content"][
+            "application/json"
+        ]["schema"]
+        assert schema_obj.get("$ref") == expected_ref
+
+    # 3. Перевіряємо наявність BankUserOut у components.schemas
+    assert "BankUserOut" in spec["components"]["schemas"]

@@ -4,9 +4,11 @@ version = "0.2.0"
 description = "CORPUS BANK — Independent Virtual PSP & Double-Entry Ledger Microservice"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "alembic>=1.14.0",
     "fastapi>=0.165.0",
     "psycopg[binary]>=3.3.9",
     "psycopg-pool>=3.2.6",
+    "sqlalchemy>=2.0.36",
     "uvicorn>=0.55.0",
 ]
 

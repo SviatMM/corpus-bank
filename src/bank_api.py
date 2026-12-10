@@ -1,28 +1,63 @@
 """Точка входу незалежного фінтех-сервісу CORPUS BANK (FastAPI, порт 8101)."""
 
 import logging
+import re
 import time
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal
-from urllib.parse import urlsplit
+from typing import Any
 
 import psycopg
-from fastapi import FastAPI, Header, Query, Request
+from fastapi import FastAPI, Header, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import config as bank_config
 import service as bank_service
 from db import check_bank_db, close_bank_pool, init_bank_db
+from schemas import (
+    AuthLoginResponse,
+    AuthMeResponse,
+    BankLoginRequest,
+    CreateInvoiceRequest,
+    DashboardResponse,
+    FreezeCardRequest,
+    FreezeCardResponse,
+    HealthResponse,
+    InvoiceCreatedResponse,
+    InvoiceDetailsResponse,
+    LoginRequest,
+    LogoutResponse,
+    PayInvoiceRequest,
+    PayInvoiceResponse,
+    RecentEventsResponse,
+    RefundInvoiceRequest,
+    RefundInvoiceResponse,
+    TopupAccountRequest,
+    TopupAccountResponse,
+)
+
+__all__ = [
+    "SESSION_COOKIE_NAME",
+    "BankLoginRequest",
+    "CreateInvoiceRequest",
+    "FreezeCardRequest",
+    "LoginRequest",
+    "PayInvoiceRequest",
+    "RefundInvoiceRequest",
+    "TopupAccountRequest",
+    "app",
+    "create_app",
+    "lifespan",
+]
 
 STATIC_DIR = Path(__file__).parent / "static"
 SESSION_COOKIE_NAME = "corpus_bank_session"
+_SAFE_REQUEST_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
 http_logger = logging.getLogger("corpus.bank.http")
 
 if bank_config.bank_settings.log_sql:
@@ -33,83 +68,14 @@ if bank_config.bank_settings.log_sql:
     )
 
 
-class LoginRequest(BaseModel):
-    """Запит на автентифікацію користувача або адміністратора CORPUS BANK."""
+def _resolve_request_id(raw_value: str | None) -> str:
+    """Перевірити безпечний вхідний X-Request-ID або згенерувати 16-hex UUID."""
+    # 1. Приймаємо лише ASCII буквено-цифровий ID з дефісом/підкресленням (<= 64)
+    if raw_value is not None and _SAFE_REQUEST_ID_RE.match(raw_value):
+        return raw_value
 
-    model_config = ConfigDict(extra="forbid")
-
-    email: str = Field(min_length=5, max_length=254)
-    password: str = Field(min_length=1, max_length=200)
-
-
-class CreateInvoiceRequest(BaseModel):
-    """Запит магазину-мерчанта на створення платіжного інвойсу в CORPUS BANK."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    external_order_id: str = Field(min_length=1, max_length=80)
-    idempotency_key: str = Field(min_length=4, max_length=120)
-    amount: Decimal = Field(gt=0, allow_inf_nan=False)
-    currency: Literal["UAH", "USD", "EUR"] = Field(default="UAH")
-    description: str = Field(default="", max_length=300)
-    customer_email: str = Field(default="", max_length=254)
-    return_url: str = Field(
-        default_factory=lambda: bank_config.bank_settings.store_public_url,
-        max_length=500,
-    )
-
-    @field_validator("return_url")
-    @classmethod
-    def validate_return_url(cls, value: str) -> str:
-        """Перевірити схему http/https і білий список хостів проти Open Redirect."""
-        # 1. Валідуємо схему, відсутність userinfo та наявність хоста
-        clean = value.strip()
-        parsed = urlsplit(clean)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError("return_url має починатися з http:// або https://")
-        if parsed.username or parsed.password:
-            raise ValueError("return_url не може містити облікові дані у URL")
-
-        # 2. Перевіряємо хост за білим списком дозволених доменів банку/магазину
-        hostname = (parsed.hostname or "").lower()
-        allowed_hosts = bank_config.bank_settings.allowed_return_hosts
-        if not hostname or hostname not in allowed_hosts:
-            raise ValueError("Хост return_url не входить до списку дозволених")
-        return clean
-
-
-class PayInvoiceRequest(BaseModel):
-    """Запит платника на списання коштів з обраної віртуальної картки."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    card_id: int = Field(gt=0)
-
-
-class RefundInvoiceRequest(BaseModel):
-    """Запит магазину-мерчанта на часткове або повне повернення коштів покупцю."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    reason: str = Field(default="Скасування замовлення", max_length=300)
-    amount: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
-    idempotency_key: str | None = Field(default=None, min_length=4, max_length=120)
-
-
-class TopupAccountRequest(BaseModel):
-    """Запит на поповнення віртуального рахунку через казначейство."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    amount: Decimal = Field(ge=100, le=250000, allow_inf_nan=False)
-
-
-class FreezeCardRequest(BaseModel):
-    """Запит на заморожування або розморожування платіжної картки."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    is_frozen: bool
+    # 2. Інакше генеруємо новий трасувальний ідентифікатор запиту
+    return uuid.uuid4().hex[:16]
 
 
 def _extract_session_token(request: Request) -> str | None:
@@ -197,16 +163,23 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
             "Authorization",
             "X-Merchant-Key",
             "Idempotency-Key",
+            "X-Request-ID",
         ],
+        expose_headers=["X-Request-ID"],
     )
 
     @application.middleware("http")
     async def bank_headers_and_logging(request: Request, call_next: Any) -> Any:
-        """Додати заголовки безпеки (вкл. HSTS у prod) й залогувати HTTP-запити."""
+        """Прокинути X-Request-ID, додати заголовки безпеки й залогувати запит."""
+        # 1. Визначаємо безпечний X-Request-ID для кореляції запиту й логів
+        request_id = _resolve_request_id(request.headers.get("x-request-id"))
+        request.state.request_id = request_id
+
         started = time.perf_counter()
         response = await call_next(request)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
 
+        # 2. Логуємо API-запити з X-Request-ID та тривалістю виконання
         path = request.url.path
         if (
             bank_config.bank_settings.log_sql
@@ -214,13 +187,16 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
             and path != "/api/v1/health"
         ):
             http_logger.info(
-                "[BANK HTTP] %s %s -> %s (%.1fms)",
+                "[BANK HTTP] [%s] %s %s -> %s (%.1fms)",
+                request_id,
                 request.method,
                 path,
                 response.status_code,
                 elapsed_ms,
             )
 
+        # 3. Додаємо X-Request-ID та обов'язкові заголовки безпеки (вкл. HSTS у prod)
+        response.headers["X-Request-ID"] = request_id
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault(
@@ -259,31 +235,31 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
     application.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     # 3. Системні маршрути та автентифікація користувачів CORPUS BANK
-    @application.get("/api/v1/health", tags=["system"])
-    def bank_health_route() -> JSONResponse:
+    @application.get("/api/v1/health", response_model=HealthResponse, tags=["system"])
+    def bank_health_route(response: Response) -> dict[str, str]:
         """Перевірити стан CORPUS BANK та підключення до bank_db."""
         try:
             if check_bank_db():
-                return JSONResponse(
-                    status_code=200,
-                    content={
-                        "status": "ok",
-                        "service": "corpus_bank",
-                        "db": "connected",
-                    },
-                )
+                return {
+                    "status": "ok",
+                    "service": "corpus_bank",
+                    "db": "connected",
+                }
         except (psycopg.Error, OSError, TimeoutError):
             pass
-        return JSONResponse(
-            status_code=503,
-            content={"status": "error", "service": "corpus_bank", "db": "disconnected"},
-        )
+        response.status_code = 503
+        return {
+            "status": "error",
+            "service": "corpus_bank",
+            "db": "disconnected",
+        }
 
-    @application.post("/api/v1/auth/login", tags=["auth"])
-    def login_route(body: LoginRequest) -> JSONResponse:
+    @application.post(
+        "/api/v1/auth/login", response_model=AuthLoginResponse, tags=["auth"]
+    )
+    def login_route(body: BankLoginRequest, response: Response) -> dict[str, Any]:
         """Автентифікувати користувача банку і виставити HttpOnly сесійний cookie."""
         result = bank_service.login_bank_user(body.email, body.password)
-        response = JSONResponse(status_code=200, content=result)
         is_secure = (
             active_settings.app_env == "production"
             or bank_config.bank_settings.app_env == "production"
@@ -297,9 +273,9 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
             max_age=bank_service.SESSION_TTL_HOURS * 3600,
             path="/",
         )
-        return response
+        return result
 
-    @application.get("/api/v1/auth/me", tags=["auth"])
+    @application.get("/api/v1/auth/me", response_model=AuthMeResponse, tags=["auth"])
     def auth_me_route(request: Request) -> dict[str, Any]:
         """Повернути профіль поточного автентифікованого користувача банку."""
         user = _require_bank_user(request)
@@ -312,17 +288,20 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
             }
         }
 
-    @application.post("/api/v1/auth/logout", tags=["auth"])
-    def logout_route(request: Request) -> JSONResponse:
+    @application.post(
+        "/api/v1/auth/logout", response_model=LogoutResponse, tags=["auth"]
+    )
+    def logout_route(request: Request, response: Response) -> dict[str, bool]:
         """Відкликати поточну сесію користувача й видалити HttpOnly cookie."""
         raw_token = _extract_session_token(request)
         payload = bank_service.logout_bank_session(raw_token)
-        response = JSONResponse(status_code=200, content=payload)
         response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
-        return response
+        return payload
 
     # 4. Захищені банківські, checkout та мерчант-маршрути (закритий периметр)
-    @application.get("/api/v1/dashboard", tags=["bank"])
+    @application.get(
+        "/api/v1/dashboard", response_model=DashboardResponse, tags=["bank"]
+    )
     def dashboard_route(
         request: Request,
         limit: int = Query(default=50, ge=1, le=200),
@@ -336,7 +315,12 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
             limit=limit,
         )
 
-    @application.post("/api/v1/invoices", status_code=201, tags=["merchant"])
+    @application.post(
+        "/api/v1/invoices",
+        status_code=201,
+        response_model=InvoiceCreatedResponse,
+        tags=["merchant"],
+    )
     def create_invoice_route(
         body: CreateInvoiceRequest,
         x_merchant_key: str = Header(default="", alias="X-Merchant-Key"),
@@ -353,13 +337,21 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
             return_url=body.return_url,
         )
 
-    @application.get("/api/v1/invoices/{invoice_id}", tags=["checkout"])
+    @application.get(
+        "/api/v1/invoices/{invoice_id}",
+        response_model=InvoiceDetailsResponse,
+        tags=["checkout"],
+    )
     def get_invoice_route(invoice_id: str, request: Request) -> dict[str, Any]:
         """Отримати деталі інвойсу та власні картки користувача для оплати."""
         current_user = _require_bank_user(request)
         return bank_service.get_invoice_details(invoice_id, current_user=current_user)
 
-    @application.post("/api/v1/invoices/{invoice_id}/pay", tags=["checkout"])
+    @application.post(
+        "/api/v1/invoices/{invoice_id}/pay",
+        response_model=PayInvoiceResponse,
+        tags=["checkout"],
+    )
     def pay_invoice_route(
         invoice_id: str,
         body: PayInvoiceRequest,
@@ -373,7 +365,11 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
             current_user=current_user,
         )
 
-    @application.post("/api/v1/invoices/{invoice_id}/refund", tags=["merchant"])
+    @application.post(
+        "/api/v1/invoices/{invoice_id}/refund",
+        response_model=RefundInvoiceResponse,
+        tags=["merchant"],
+    )
     def refund_invoice_route(
         invoice_id: str,
         body: RefundInvoiceRequest,
@@ -392,7 +388,11 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
             idempotency_key=effective_idem,
         )
 
-    @application.post("/api/v1/accounts/{account_id}/topup", tags=["bank"])
+    @application.post(
+        "/api/v1/accounts/{account_id}/topup",
+        response_model=TopupAccountResponse,
+        tags=["bank"],
+    )
     def topup_account_route(
         account_id: int,
         body: TopupAccountRequest,
@@ -406,7 +406,11 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
             current_user=current_user,
         )
 
-    @application.patch("/api/v1/cards/{card_id}/freeze", tags=["bank"])
+    @application.patch(
+        "/api/v1/cards/{card_id}/freeze",
+        response_model=FreezeCardResponse,
+        tags=["bank"],
+    )
     def freeze_card_route(
         card_id: int,
         body: FreezeCardRequest,
@@ -420,7 +424,11 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
             current_user=current_user,
         )
 
-    @application.get("/api/v1/events/recent", tags=["notifications"])
+    @application.get(
+        "/api/v1/events/recent",
+        response_model=RecentEventsResponse,
+        tags=["notifications"],
+    )
     def recent_events_route(
         request: Request,
         since_id: int = Query(default=0, ge=0),

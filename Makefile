@@ -5,7 +5,7 @@
 
 .DEFAULT_GOAL := help
 
-.PHONY: help dev migrate lint format test
+.PHONY: help dev migrate alembic-current alembic-stamp lint format test
 
 help: ## Показати список доступних команд corpus-bank
 	@echo "CORPUS BANK (v0.2.0) — доступні команди:"
@@ -19,6 +19,12 @@ dev: ## Запустити локальний FastAPI-сервер CORPUS BANK (
 
 migrate: ## Застосувати схему bank_db (10 табл.), сідінг і ролі bank_app / bank_readonly
 	PYTHONPATH=src uv run python -c "from pathlib import Path; from db import get_bank_connection, init_bank_db; init_bank_db(); sql_text = Path('src/roles.sql').read_text(encoding='utf-8'); conn = get_bank_connection(); conn.execute(sql_text); conn.commit(); conn.close(); print('OK: схему bank_db і ролі застосовано.')"
+
+alembic-current: ## Показати поточну ревізію Alembic у bank_db
+	uv run alembic current
+
+alembic-stamp: ## Зафіксувати поточну схему bank_db на ревізії 0001_baseline
+	uv run alembic stamp 0001_baseline
 
 lint: ## Перевірити стиль і форматування коду через ruff та синтаксис JS
 	uv run ruff check
