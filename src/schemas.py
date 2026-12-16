@@ -18,6 +18,37 @@ class BankLoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=200)
 
 
+class BankRegisterRequest(BaseModel):
+    """Запит на самостійну реєстрацію клієнтського акаунта CORPUS BANK."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    full_name: str = Field(min_length=1, max_length=160)
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=8, max_length=200)
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_full_name(cls, value: str) -> str:
+        """Нормалізувати ім'я та відхилити рядок із самих пробілів."""
+        clean = value.strip()
+        if not clean:
+            raise ValueError("Повне ім'я не може бути порожнім")
+        return clean
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        """Нормалізувати email до нижнього регістру й перевірити базовий формат."""
+        clean = value.strip().lower()
+        if len(clean) < 5 or "@" not in clean or " " in clean:
+            raise ValueError("Некоректний формат email")
+        local, _, domain = clean.partition("@")
+        if not local or not domain or "." not in domain:
+            raise ValueError("Некоректний формат email")
+        return clean
+
+
 LoginRequest = BankLoginRequest
 
 

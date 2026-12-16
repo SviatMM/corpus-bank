@@ -35,6 +35,7 @@ from schemas import (
     AuthMeResponse,
     AuthSessionResponse,
     BankLoginRequest,
+    BankRegisterRequest,
     CreateInvoiceRequest,
     DashboardResponse,
     FreezeCardRequest,
@@ -59,6 +60,7 @@ __all__ = [
     "SESSION_COOKIE_NAME",
     "AdminRefundRequest",
     "BankLoginRequest",
+    "BankRegisterRequest",
     "CreateInvoiceRequest",
     "FreezeCardRequest",
     "LoginRequest",
@@ -108,6 +110,19 @@ def _require_bank_user(request: Request) -> dict[str, Any]:
     if not raw_token:
         raise bank_service.BankError("Потрібна автентифікація CORPUS BANK", 401)
     return bank_service.authenticate_bank_session(raw_token)
+
+
+def _set_session_cookie(response: Response, access_token: str, is_secure: bool) -> None:
+    """Виставити HttpOnly сесійний cookie для CORPUS BANK."""
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=access_token,
+        httponly=True,
+        samesite="lax",
+        secure=is_secure,
+        max_age=bank_service.SESSION_TTL_HOURS * 3600,
+        path="/",
+    )
 
 
 def _resolve_merchant_or_user(
@@ -352,15 +367,27 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
             active_settings.app_env == "production"
             or bank_config.bank_settings.app_env == "production"
         )
-        response.set_cookie(
-            key=SESSION_COOKIE_NAME,
-            value=result["access_token"],
-            httponly=True,
-            samesite="lax",
-            secure=is_secure,
-            max_age=bank_service.SESSION_TTL_HOURS * 3600,
-            path="/",
+        _set_session_cookie(response, result["access_token"], is_secure)
+        return result
+
+    @application.post(
+        "/api/v1/auth/register",
+        status_code=201,
+        response_model=AuthLoginResponse,
+        tags=["auth"],
+    )
+    def register_route(body: BankRegisterRequest, response: Response) -> dict[str, Any]:
+        """Зареєструвати нового клієнта банку й виставити HttpOnly сесійний cookie."""
+        result = bank_service.register_bank_client(
+            full_name=body.full_name,
+            email=body.email,
+            password=body.password,
         )
+        is_secure = (
+            active_settings.app_env == "production"
+            or bank_config.bank_settings.app_env == "production"
+        )
+        _set_session_cookie(response, result["access_token"], is_secure)
         return result
 
     @application.get("/api/v1/auth/me", response_model=AuthMeResponse, tags=["auth"])

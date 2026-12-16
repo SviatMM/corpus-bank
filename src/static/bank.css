@@ -1260,6 +1260,46 @@ select {
   gap: 16px;
 }
 
+.auth-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border: 1px solid var(--hairline-strong);
+  background-color: var(--bg-canvas);
+}
+
+.auth-tab {
+  min-height: 36px;
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-editorial),
+    color var(--dur-fast) var(--ease-editorial);
+}
+
+.auth-tab + .auth-tab {
+  border-left: 1px solid var(--hairline-strong);
+}
+
+.auth-tab:hover {
+  color: var(--ink-primary);
+}
+
+.auth-tab.is-active {
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  box-shadow: inset 0 -2px 0 var(--accent-rust);
+}
+
+.auth-tab:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .auth-field {
   display: flex;
   flex-direction: column;

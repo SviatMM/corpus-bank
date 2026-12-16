@@ -617,7 +617,39 @@ function updateHeaderAuthState(user) {
 // ZERO-XSS LOGIN CARD (DASHBOARD & HOSTED CHECKOUT)
 // =============================================================================
 function buildLoginCard({ title, subtitle, onAuthenticated, wrapCard = true }) {
+  let authMode = "login";
   const errorBox = el("div", { className: "pay-error is-hidden", attrs: { hidden: "" } });
+
+  const loginTabBtn = el("button", {
+    className: "auth-tab is-active",
+    text: "Вхід",
+    attrs: { type: "button", "aria-pressed": "true" },
+  });
+  const registerTabBtn = el("button", {
+    className: "auth-tab",
+    text: "Реєстрація",
+    attrs: { type: "button", "aria-pressed": "false" },
+  });
+  const authTabs = el("div", { className: "auth-tabs", attrs: { role: "tablist" } }, [
+    loginTabBtn,
+    registerTabBtn,
+  ]);
+
+  const fullNameInput = el("input", {
+    className: "auth-input",
+    attrs: {
+      type: "text",
+      name: "full_name",
+      autocomplete: "name",
+      placeholder: "Іван Петренко",
+      maxlength: "160",
+    },
+  });
+  const fullNameField = el("div", { className: "auth-field is-hidden", attrs: { hidden: "" } }, [
+    el("label", { text: "Повне ім'я" }),
+    fullNameInput,
+  ]);
+
   const emailInput = el("input", {
     className: "auth-input",
     attrs: {
@@ -628,6 +660,7 @@ function buildLoginCard({ title, subtitle, onAuthenticated, wrapCard = true }) {
       required: "required",
     },
   });
+  const passwordLabel = el("label", { text: "Пароль" });
   const passwordInput = el("input", {
     className: "auth-input",
     attrs: {
@@ -676,6 +709,36 @@ function buildLoginCard({ title, subtitle, onAuthenticated, wrapCard = true }) {
       ])
     : null;
 
+  const setAuthMode = (nextMode) => {
+    if (isLoginInFlight || authMode === nextMode) return;
+    authMode = nextMode;
+    const isRegister = authMode === "register";
+    loginTabBtn.classList.toggle("is-active", !isRegister);
+    registerTabBtn.classList.toggle("is-active", isRegister);
+    loginTabBtn.setAttribute("aria-pressed", String(!isRegister));
+    registerTabBtn.setAttribute("aria-pressed", String(isRegister));
+
+    setVisible(errorBox, false);
+    errorBox.textContent = "";
+    setVisible(fullNameField, isRegister);
+    fullNameInput.required = isRegister;
+
+    passwordLabel.textContent = isRegister ? "Пароль (мін. 8 символів)" : "Пароль";
+    passwordInput.setAttribute("autocomplete", isRegister ? "new-password" : "current-password");
+    if (isRegister) {
+      passwordInput.setAttribute("minlength", "8");
+    } else {
+      passwordInput.removeAttribute("minlength");
+    }
+    submitBtn.textContent = isRegister ? "Створити акаунт банку" : "Увійти в CORPUS BANK";
+    if (devHint) {
+      setVisible(devHint, !isRegister);
+    }
+  };
+
+  loginTabBtn.addEventListener("click", () => setAuthMode("login"));
+  registerTabBtn.addEventListener("click", () => setAuthMode("register"));
+
   let formSubmitted = false;
 
   const form = el(
@@ -687,37 +750,60 @@ function buildLoginCard({ title, subtitle, onAuthenticated, wrapCard = true }) {
           ev.preventDefault();
           ev.stopImmediatePropagation();
           if (isLoginInFlight || formSubmitted || submitBtn.disabled) return;
+          const isRegister = authMode === "register";
           isLoginInFlight = true;
           setVisible(errorBox, false);
           errorBox.textContent = "";
           submitBtn.disabled = true;
+          loginTabBtn.disabled = true;
+          registerTabBtn.disabled = true;
+          fullNameInput.readOnly = true;
           emailInput.readOnly = true;
           passwordInput.readOnly = true;
-          submitBtn.textContent = "Перевірка облікових даних…";
+          submitBtn.textContent = isRegister
+            ? "Створення акаунта…"
+            : "Перевірка облікових даних…";
           let succeeded = false;
           try {
-            const res = await bankFetch("/api/v1/auth/login", {
-              method: "POST",
-              body: {
-                email: emailInput.value.trim(),
-                password: passwordInput.value,
-              },
-            });
+            const endpoint = isRegister ? "/api/v1/auth/register" : "/api/v1/auth/login";
+            const body = isRegister
+              ? {
+                  full_name: fullNameInput.value.trim(),
+                  email: emailInput.value.trim(),
+                  password: passwordInput.value,
+                }
+              : {
+                  email: emailInput.value.trim(),
+                  password: passwordInput.value,
+                };
+            const res = await bankFetch(endpoint, { method: "POST", body });
             succeeded = true;
             formSubmitted = true;
             updateHeaderAuthState(res.user);
-            showToast(`Вітаємо, ${res.user.full_name}`, "shield");
+            showToast(
+              isRegister
+                ? `Акаунт створено, ${res.user.full_name}`
+                : `Вітаємо, ${res.user.full_name}`,
+              "shield",
+            );
             await onAuthenticated(res.user);
           } catch (err) {
-            errorBox.textContent = err.message || "Помилка входу в CORPUS BANK";
+            errorBox.textContent =
+              err.message ||
+              (isRegister ? "Помилка реєстрації в CORPUS BANK" : "Помилка входу в CORPUS BANK");
             setVisible(errorBox, true);
           } finally {
             isLoginInFlight = false;
             if (!succeeded) {
               submitBtn.disabled = false;
+              loginTabBtn.disabled = false;
+              registerTabBtn.disabled = false;
+              fullNameInput.readOnly = false;
               emailInput.readOnly = false;
               passwordInput.readOnly = false;
-              submitBtn.textContent = "Увійти в CORPUS BANK";
+              submitBtn.textContent = isRegister
+                ? "Створити акаунт банку"
+                : "Увійти в CORPUS BANK";
             }
           }
         },
@@ -735,13 +821,15 @@ function buildLoginCard({ title, subtitle, onAuthenticated, wrapCard = true }) {
         el("h1", { className: "bank-section__title", text: title }),
         el("p", { className: "bank-muted", text: subtitle }),
       ]),
+      authTabs,
       errorBox,
+      fullNameField,
       el("div", { className: "auth-field" }, [
         el("label", { text: "Email акаунта банку" }),
         emailInput,
       ]),
       el("div", { className: "auth-field" }, [
-        el("label", { text: "Пароль" }),
+        passwordLabel,
         passwordInput,
       ]),
       submitBtn,

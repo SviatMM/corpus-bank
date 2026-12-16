@@ -321,6 +321,11 @@ def test_openapi_schema_has_typed_response_models_for_all_json_routes() -> None:
     expected_refs = {
         ("/api/v1/health", "get", "200"): "#/components/schemas/HealthResponse",
         ("/api/v1/auth/login", "post", "200"): "#/components/schemas/AuthLoginResponse",
+        (
+            "/api/v1/auth/register",
+            "post",
+            "201",
+        ): "#/components/schemas/AuthLoginResponse",
         ("/api/v1/auth/me", "get", "200"): "#/components/schemas/AuthMeResponse",
         (
             "/api/v1/auth/session",

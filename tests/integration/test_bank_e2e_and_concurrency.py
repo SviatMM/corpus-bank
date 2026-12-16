@@ -1576,3 +1576,123 @@ def test_admin_refund_and_webhook_retry_rbac_and_ledger_invariant(
     assert st_wh_ok == 200
     assert retry_data["original_delivery_id"] == delivery_id
     assert retry_data["invoice_id"] == inv["invoice_id"]
+
+
+def test_register_bank_client_creates_account_card_session_and_cookie(
+    bank_sandbox: BankTestSandbox,
+) -> None:
+    """Самореєстрація створює клієнта, рахунок UAH, картку й HttpOnly сесію."""
+    _ = bank_sandbox
+    reg_email = f"reg.{uuid.uuid4().hex[:10]}@corpusterrae.ua"
+    created_user_id: int | None = None
+
+    try:
+        # 1. Реєструємо нового клієнта (з пробілами та верхнім регістром в email)
+        status, data, headers = asgi_request(
+            "POST",
+            "/api/v1/auth/register",
+            payload={
+                "full_name": "  Олена Ковальчук  ",
+                "email": f"  {reg_email.upper()}  ",
+                "password": "StrongPassword123",
+            },
+        )
+        assert status == 201
+        assert data["token_type"] == "bearer"
+        assert data["user"]["email"] == reg_email
+        assert data["user"]["full_name"] == "Олена Ковальчук"
+        assert data["user"]["role"] == "customer"
+        created_user_id = int(data["user"]["id"])
+
+        # 2. Перевіряємо HttpOnly + SameSite=lax у Set-Cookie та /auth/me і /dashboard
+        set_cookie_raw = " ".join(headers.get("set-cookie", [])).lower()
+        assert "corpus_bank_session=" in set_cookie_raw
+        assert "httponly" in set_cookie_raw
+        assert "samesite=lax" in set_cookie_raw
+        cookie_token = extract_cookie(headers)
+        assert cookie_token == data["access_token"]
+
+        st_me, me_data, _ = asgi_request(
+            "GET", "/api/v1/auth/me", cookies={"corpus_bank_session": cookie_token}
+        )
+        assert st_me == 200
+        assert me_data["user"]["id"] == created_user_id
+
+        st_dash, dash_data, _ = asgi_request(
+            "GET", "/api/v1/dashboard", cookies={"corpus_bank_session": cookie_token}
+        )
+        assert st_dash == 200
+        assert len(dash_data["accounts"]) == 1
+        acc = dash_data["accounts"][0]
+        assert acc["currency"] == "UAH"
+        assert Decimal(str(acc["balance"])) == Decimal("0.00")
+        assert acc["card_id"] is not None
+        assert acc["is_frozen"] is False
+        assert acc["brand"] in ("VISA", "MASTERCARD")
+        assert len(acc["last4"]) == 4
+
+        # 3. Повторна реєстрація того самого email повертає 409 Conflict
+        st_dup, dup_data, _ = asgi_request(
+            "POST",
+            "/api/v1/auth/register",
+            payload={
+                "full_name": "Олена Дубль",
+                "email": reg_email,
+                "password": "AnotherPassword123",
+            },
+        )
+        assert st_dup == 409
+        assert "email" in dup_data["detail"].lower()
+    finally:
+        if created_user_id is not None:
+            with bank_db.get_bank_connection() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM accounts WHERE user_id = %s",
+                    (created_user_id,),
+                )
+                cur.execute(
+                    "DELETE FROM bank_users WHERE id = %s",
+                    (created_user_id,),
+                )
+
+
+def test_register_bank_client_rejects_short_password_and_role_override(
+    bank_sandbox: BankTestSandbox,
+) -> None:
+    """Реєстрація відхиляє короткий пароль, порожнє ім'я і передачу role (422)."""
+    _ = bank_sandbox
+    unique_email = f"invalid.{uuid.uuid4().hex[:10]}@corpusterrae.ua"
+
+    st_short, _, _ = asgi_request(
+        "POST",
+        "/api/v1/auth/register",
+        payload={
+            "full_name": "Тест Користувач",
+            "email": unique_email,
+            "password": "short",
+        },
+    )
+    assert st_short == 422
+
+    st_blank, _, _ = asgi_request(
+        "POST",
+        "/api/v1/auth/register",
+        payload={
+            "full_name": "   ",
+            "email": unique_email,
+            "password": "StrongPassword123",
+        },
+    )
+    assert st_blank == 422
+
+    st_role, _, _ = asgi_request(
+        "POST",
+        "/api/v1/auth/register",
+        payload={
+            "full_name": "Тест Адмін",
+            "email": unique_email,
+            "password": "StrongPassword123",
+            "role": "admin",
+        },
+    )
+    assert st_role == 422

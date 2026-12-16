@@ -2,6 +2,7 @@
 
 import json
 import logging
+import secrets
 import time
 import urllib.error
 import urllib.request
@@ -17,6 +18,7 @@ from config import bank_settings
 from crypto import (
     generate_receipt_code,
     generate_session_token,
+    hash_password,
     hash_session_token,
     sign_webhook_payload,
     verify_password,
@@ -505,6 +507,99 @@ def login_bank_user(email: str, password: str) -> dict[str, Any]:
     if login_result is None:
         raise BankError("Помилка створення сесії банку", 500)
     return login_result
+
+
+def register_bank_client(
+    *, full_name: str, email: str, password: str
+) -> dict[str, Any]:
+    """Зареєструвати клієнта банку з рахунком UAH, віртуальною карткою та сесією."""
+    # 1. Нормалізуємо вхідні дані та хешуємо пароль поза транзакцією БД
+    clean_name = full_name.strip()
+    clean_email = email.strip().lower()
+    password_hash = hash_password(password)
+
+    now = datetime.now(UTC)
+    account_number = f"UA21322313000002620{secrets.randbelow(10**10):010d}"
+    card_label = f"CORPUS VIRTUAL · {clean_name}"[:100]
+    last4 = f"{secrets.randbelow(10000):04d}"
+    exp_month = now.month
+    exp_year = min(now.year + 4, 2040)
+
+    # 2. В одній транзакції створюємо клієнта, рахунок UAH, віртуальну картку й сесію
+    try:
+        with get_bank_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM bank_users WHERE LOWER(email) = LOWER(%s)",
+                (clean_email,),
+            )
+            if cur.fetchone() is not None:
+                raise BankError("Користувач із таким email уже зареєстрований", 409)
+
+            cur.execute(
+                """
+                INSERT INTO bank_users (
+                    email, password_hash, full_name, role, is_active
+                )
+                VALUES (%s, %s, %s, 'customer', TRUE)
+                RETURNING id, email, full_name, role
+                """,
+                (clean_email, password_hash, clean_name),
+            )
+            user_row = cur.fetchone()
+
+            cur.execute(
+                """
+                INSERT INTO accounts (
+                    user_id, account_number, owner_email, owner_name,
+                    account_type, currency, balance, is_active
+                )
+                VALUES (%s, %s, %s, %s, 'customer', 'UAH', %s, TRUE)
+                RETURNING id
+                """,
+                (
+                    user_row["id"],
+                    account_number,
+                    clean_email,
+                    clean_name[:120],
+                    Decimal("0.00"),
+                ),
+            )
+            account_row = cur.fetchone()
+
+            cur.execute(
+                """
+                INSERT INTO cards (
+                    account_id, card_label, brand, last4, exp_month, exp_year, is_frozen
+                )
+                VALUES (%s, %s, 'VISA', %s, %s, %s, FALSE)
+                """,
+                (account_row["id"], card_label, last4, exp_month, exp_year),
+            )
+
+            raw_token, token_hash = generate_session_token()
+            expires_at = now + timedelta(hours=SESSION_TTL_HOURS)
+            cur.execute(
+                """
+                INSERT INTO bank_sessions (bank_user_id, token_hash, expires_at)
+                VALUES (%s, %s, %s)
+                """,
+                (user_row["id"], token_hash, expires_at),
+            )
+    except psycopg.errors.UniqueViolation as exc:
+        raise BankError("Користувач із таким email уже зареєстрований", 409) from exc
+
+    # 3. Повертаємо дані сесії у форматі AuthLoginResponse
+    return {
+        "access_token": raw_token,
+        "token_type": "bearer",
+        "expires_at": expires_at.isoformat(),
+        "user": {
+            "id": int(user_row["id"]),
+            "email": user_row["email"],
+            "full_name": user_row["full_name"],
+            "role": user_row["role"],
+        },
+    }
 
 
 def authenticate_bank_session(raw_token: str) -> dict[str, Any]:
