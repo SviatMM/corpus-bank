@@ -22,3 +22,5 @@ tools/computer_use/
 
 # Системні файли macOS
 .DS_Store
+.vercel
+.env*
