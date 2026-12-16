@@ -261,6 +261,7 @@ def test_schemas_module_owns_dtos_and_bank_api_reexports() -> None:
         "BankUserOut",
         "AuthLoginResponse",
         "AuthMeResponse",
+        "AuthSessionResponse",
         "LogoutResponse",
         "InvoiceCreatedResponse",
         "InvoiceDetailsResponse",
@@ -315,6 +316,11 @@ def test_openapi_schema_has_typed_response_models_for_all_json_routes() -> None:
         ("/api/v1/health", "get", "200"): "#/components/schemas/HealthResponse",
         ("/api/v1/auth/login", "post", "200"): "#/components/schemas/AuthLoginResponse",
         ("/api/v1/auth/me", "get", "200"): "#/components/schemas/AuthMeResponse",
+        (
+            "/api/v1/auth/session",
+            "get",
+            "200",
+        ): "#/components/schemas/AuthSessionResponse",
         ("/api/v1/auth/logout", "post", "200"): "#/components/schemas/LogoutResponse",
         ("/api/v1/dashboard", "get", "200"): "#/components/schemas/DashboardResponse",
         (
@@ -337,6 +343,16 @@ def test_openapi_schema_has_typed_response_models_for_all_json_routes() -> None:
             "post",
             "200",
         ): "#/components/schemas/RefundInvoiceResponse",
+        (
+            "/api/v1/admin/invoices/{invoice_id}/refund",
+            "post",
+            "200",
+        ): "#/components/schemas/RefundInvoiceResponse",
+        (
+            "/api/v1/admin/webhooks/{delivery_id}/retry",
+            "post",
+            "200",
+        ): "#/components/schemas/WebhookRetryResponse",
         (
             "/api/v1/accounts/{account_id}/topup",
             "post",
@@ -372,3 +388,41 @@ def test_openapi_schema_has_typed_response_models_for_all_json_routes() -> None:
 
     # 3. Перевіряємо наявність BankUserOut у components.schemas
     assert "BankUserOut" in spec["components"]["schemas"]
+
+
+def test_auth_session_endpoint_gates_dev_hints_by_app_env() -> None:
+    """GET /api/v1/auth/session віддає 200 без 401 і ховає dev-підказки у production."""
+    from conftest import asgi_request
+
+    # 1. У development-профілі dev_hints_enabled=True, authenticated=False без 401
+    st_dev, dev_body, _ = asgi_request("GET", "/api/v1/auth/session")
+    assert st_dev == 200
+    assert dev_body["authenticated"] is False
+    assert dev_body["user"] is None
+    assert dev_body["dev_hints_enabled"] is True
+    assert dev_body["store_url"]
+
+    # 2. У production-профілі dev_hints_enabled=False
+    prod_settings = BankSettings(
+        app_env="production",
+        database_url="postgresql://bank_admin:x@127.0.0.1:5434/bank_db",
+        merchant_api_key="prod_bank_merchant_key_secure_2026",
+        webhook_secret="prod_bank_webhook_secret_secure_2026",
+        store_webhook_url="https://shop.corpusterrae.ua/api/v1/webhooks/corpus-bank",
+        public_bank_url="https://pay.corpusbank.ua",
+        store_public_url="https://shop.corpusterrae.ua",
+        log_sql=False,
+        skip_startup_ddl=True,
+        bank_admin_email="admin@corpusbank.ua",
+        bank_admin_password="ProdBankAdmin!2026",
+        allowed_return_hosts=("127.0.0.1", "localhost", "shop.corpusterrae.ua"),
+    )
+    prod_app = create_app(prod_settings)
+    st_prod, prod_body, _ = asgi_request(
+        "GET", "/api/v1/auth/session", app_override=prod_app
+    )
+    assert st_prod == 200
+    assert prod_body["authenticated"] is False
+    assert prod_body["user"] is None
+    assert prod_body["dev_hints_enabled"] is False
+    assert prod_body["store_url"] == "https://shop.corpusterrae.ua"

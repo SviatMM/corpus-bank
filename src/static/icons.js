@@ -72,6 +72,18 @@ const ICON_PATHS = {
     ["path", { d: "M10 2.5L4 5v4.6c0 3.9 2.6 6.8 6 7.9 3.4-1.1 6-4 6-7.9V5l-6-2.5Z" }],
     ["path", { d: "M7.4 10l1.9 1.9 3.6-3.8" }],
   ],
+  search: [
+    ["circle", { cx: "8.8", cy: "8.8", r: "5.2" }],
+    ["path", { d: "M12.7 12.7L16.8 16.8" }],
+  ],
+  download: [
+    ["path", { d: "M10 3.2v9.2M6.4 9.2L10 12.8l3.6-3.6" }],
+    ["path", { d: "M3.5 14v2.5h13V14" }],
+  ],
+  refund: [
+    ["path", { d: "M4.5 7.5h7.2a4.3 4.3 0 1 1 0 8.6H7.2" }],
+    ["path", { d: "M7.6 4.4L4.5 7.5l3.1 3.1" }],
+  ],
 };
 
 export function createIcon(name, size = 16) {

@@ -10,8 +10,8 @@
       rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@400;500;600&family=Inter:wght@400;500;600&display=swap"
     />
-    <link rel="stylesheet" href="/static/tokens.css" />
-    <link rel="stylesheet" href="/static/bank.css" />
+    <link rel="stylesheet" href="/static/tokens.css?v=20261215b" />
+    <link rel="stylesheet" href="/static/bank.css?v=20261215b" />
   </head>
   <body data-page="dashboard">
     <header class="bank-header">
@@ -28,6 +28,7 @@
         class="bank-nav is-hidden"
         role="tablist"
         aria-label="Розділи кабінету CORPUS BANK"
+        hidden
       >
         <button
           type="button"
@@ -57,6 +58,7 @@
           role="tab"
           aria-selected="false"
           data-workspace-tab="webhooks"
+          hidden
         ></button>
       </nav>
 
@@ -71,34 +73,38 @@
         <button
           type="button"
           id="btn-enable-push"
-          class="bank-btn bank-btn--subtle bank-btn--icon"
+          class="bank-btn bank-btn--subtle bank-btn--icon is-hidden"
           aria-label="Сповіщення macOS"
           title="Увімкнути сповіщення macOS"
+          hidden
         ></button>
         <button
           type="button"
           id="btn-refresh-bank"
-          class="bank-btn bank-btn--subtle bank-btn--icon"
+          class="bank-btn bank-btn--subtle bank-btn--icon is-hidden"
           aria-label="Оновити дані"
           title="Оновити дані банку"
+          hidden
         ></button>
-        <span id="bank-user-badge" class="bank-pill bank-pill--user is-hidden"></span>
+        <span id="bank-user-badge" class="bank-pill bank-pill--user is-hidden" hidden></span>
         <button
           type="button"
           id="btn-logout-bank"
           class="bank-btn bank-btn--danger bank-btn--sm is-hidden"
+          hidden
         ></button>
         <a
           id="link-back-store"
           href="/"
           class="bank-btn bank-btn--primary bank-btn--sm is-hidden"
+          hidden
         ></a>
       </div>
     </header>
 
-    <section id="bank-auth-gate" class="pay-shell is-hidden"></section>
+    <section id="bank-auth-gate" class="pay-shell is-hidden" hidden></section>
 
-    <main id="bank-dashboard-content" class="bank-container is-hidden">
+    <main id="bank-dashboard-content" class="bank-container is-hidden" hidden>
       <section
         id="bank-kpi-strip"
         class="bank-kpi-strip"
@@ -139,7 +145,7 @@
         </div>
       </section>
 
-      <section id="panel-invoices" class="bank-panel is-hidden" role="tabpanel">
+      <section id="panel-invoices" class="bank-panel is-hidden" role="tabpanel" hidden>
         <div class="bank-section">
           <div class="bank-section__head">
             <div>
@@ -150,11 +156,29 @@
             </div>
             <div id="bank-invoice-filters" class="bank-filter-bar"></div>
           </div>
+          <div class="bank-toolbar">
+            <div class="bank-search">
+              <span class="bank-search__icon" data-search-icon="invoices"></span>
+              <input
+                type="search"
+                id="bank-invoice-search"
+                class="bank-search__input"
+                placeholder="Пошук за № замовлення, UUID, email, платником або last4…"
+                aria-label="Пошук інвойсів"
+                autocomplete="off"
+              />
+            </div>
+            <button
+              type="button"
+              id="btn-export-invoices-csv"
+              class="bank-btn bank-btn--subtle bank-btn--sm"
+            ></button>
+          </div>
           <div id="bank-invoices-container"></div>
         </div>
       </section>
 
-      <section id="panel-ledger" class="bank-panel is-hidden" role="tabpanel">
+      <section id="panel-ledger" class="bank-panel is-hidden" role="tabpanel" hidden>
         <div class="bank-section">
           <div class="bank-section__head">
             <div>
@@ -163,19 +187,38 @@
                 Кожна операція створює збалансовану пару записів із єдиним tx_group_id
               </p>
             </div>
+            <div id="bank-ledger-filters" class="bank-filter-bar"></div>
+          </div>
+          <div class="bank-toolbar">
+            <div class="bank-search">
+              <span class="bank-search__icon" data-search-icon="ledger"></span>
+              <input
+                type="search"
+                id="bank-ledger-search"
+                class="bank-search__input"
+                placeholder="Пошук за TX Group, власником, типом або описом проводки…"
+                aria-label="Пошук у журналі подвійної бухгалтерії"
+                autocomplete="off"
+              />
+            </div>
+            <button
+              type="button"
+              id="btn-export-ledger-csv"
+              class="bank-btn bank-btn--subtle bank-btn--sm"
+            ></button>
           </div>
           <div id="bank-ledger-verify-bar"></div>
           <div id="bank-ledger-container"></div>
         </div>
       </section>
 
-      <section id="panel-webhooks" class="bank-panel is-hidden" role="tabpanel">
+      <section id="panel-webhooks" class="bank-panel is-hidden" role="tabpanel" hidden>
         <div class="bank-section">
           <div class="bank-section__head">
             <div>
               <h2 class="bank-section__title">Журнал HMAC-SHA256 Webhooks</h2>
               <p class="bank-section__desc">
-                Аудит доставки підписаних подій Transactional Outbox у CORPUS TERRAE
+                Аудит доставки підписаних подій Transactional Outbox · натисніть на рядок для інспекції або повтору
               </p>
             </div>
           </div>
@@ -190,6 +233,7 @@
       role="dialog"
       aria-modal="true"
       aria-label="Електронна квитанція"
+      hidden
     >
       <div class="bank-modal__backdrop" id="receipt-modal-backdrop"></div>
       <div class="bank-modal__card">
@@ -212,6 +256,7 @@
       role="dialog"
       aria-modal="true"
       aria-label="Поповнення рахунку"
+      hidden
     >
       <div class="bank-modal__backdrop" id="topup-modal-backdrop"></div>
       <div class="bank-modal__card">
@@ -228,7 +273,53 @@
       </div>
     </div>
 
-    <div id="bank-toast" class="bank-toast is-hidden" role="status" aria-live="polite"></div>
-    <script type="module" src="/static/bank.js"></script>
+    <div
+      id="refund-modal"
+      class="bank-modal is-hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Повернення коштів"
+      hidden
+    >
+      <div class="bank-modal__backdrop" id="refund-modal-backdrop"></div>
+      <div class="bank-modal__card">
+        <div class="bank-modal__head">
+          <h3 class="bank-modal__title">Повернення коштів (Refund)</h3>
+          <button
+            type="button"
+            id="btn-close-refund-modal"
+            class="bank-btn bank-btn--subtle bank-btn--icon"
+            aria-label="Закрити вікно повернення"
+          ></button>
+        </div>
+        <div id="refund-modal-body"></div>
+      </div>
+    </div>
+
+    <div
+      id="webhook-modal"
+      class="bank-modal is-hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Інспектор доставки вебхука"
+      hidden
+    >
+      <div class="bank-modal__backdrop" id="webhook-modal-backdrop"></div>
+      <div class="bank-modal__card bank-modal__card--wide">
+        <div class="bank-modal__head">
+          <h3 class="bank-modal__title">Інспектор HMAC-вебхука</h3>
+          <button
+            type="button"
+            id="btn-close-webhook-modal"
+            class="bank-btn bank-btn--subtle bank-btn--icon"
+            aria-label="Закрити деталі вебхука"
+          ></button>
+        </div>
+        <div id="webhook-modal-body"></div>
+      </div>
+    </div>
+
+    <div id="bank-toast" class="bank-toast is-hidden" role="status" aria-live="polite" hidden></div>
+    <script type="module" src="/static/bank.js?v=20261215b"></script>
   </body>
 </html>

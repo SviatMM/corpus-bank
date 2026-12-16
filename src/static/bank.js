@@ -115,13 +115,107 @@ function fmtIbanReadable(iban) {
   return clean.replace(/(.{4})(?=.)/g, "$1 ");
 }
 
+function setVisible(node, visible) {
+  if (!node) return;
+  const shouldShow = Boolean(visible);
+  node.hidden = !shouldShow;
+  node.classList.toggle("is-hidden", !shouldShow);
+}
+
+function setChildren(node, ...children) {
+  if (!node) return;
+  const clean = [];
+  for (const child of children) {
+    if (child !== null && child !== undefined && child !== false) {
+      clean.push(child);
+    }
+  }
+  node.replaceChildren(...clean);
+}
+
+function toKopecks(val) {
+  return Math.round(Number(val || 0) * 100);
+}
+
+function fromKopecks(kopecks) {
+  return kopecks / 100;
+}
+
+function getRemainingRefundableKopecks(inv) {
+  if (!inv || inv.status !== "paid") return 0;
+  return Math.max(0, toKopecks(inv.amount) - toKopecks(inv.refunded_amount));
+}
+
+function generateClientIdempotencyKey(prefix) {
+  if (window.crypto && typeof window.crypto.randomUUID === "function") {
+    return `${prefix}-${window.crypto.randomUUID()}`;
+  }
+  const rand = Math.random().toString(16).slice(2, 14);
+  return `${prefix}-${Date.now()}-${rand}`;
+}
+
+function sanitizeCsvCell(value) {
+  const raw = value === null || value === undefined ? "" : String(value);
+  const safe =
+    /^[=+\-@\t\r]/.test(raw) || /^\s+[=+\-@]/.test(raw) ? `'${raw}` : raw;
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+function downloadSafeCsv(filename, headers, rows) {
+  const lines = [
+    headers.map(sanitizeCsvCell).join(","),
+    ...rows.map((row) => row.map(sanitizeCsvCell).join(",")),
+  ];
+  const blob = new Blob(["\uFEFF", lines.join("\r\n")], {
+    type: "text/csv;charset=utf-8;",
+  });
+  const objectUrl = URL.createObjectURL(blob);
+  const link = el("a", {
+    attrs: {
+      href: objectUrl,
+      download: filename,
+    },
+  });
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}
+
+function getEffectiveInvoiceStatus(inv) {
+  if (inv && inv.status === "paid" && Number(inv.refunded_amount || 0) > 0) {
+    return "partially_refunded";
+  }
+  return (inv && inv.status) || "";
+}
+
+function formatInvoiceSubtitle(inv) {
+  const merchant = String((inv && inv.merchant_name) || "").trim();
+  const desc = String((inv && inv.description) || "").trim();
+  if (!desc) {
+    return merchant ? `${merchant} · Оплата замовлення` : "Оплата замовлення";
+  }
+  if (!merchant) return desc;
+  const lowerDesc = desc.toLowerCase();
+  const lowerMerchant = merchant.toLowerCase();
+  if (lowerDesc === lowerMerchant || lowerDesc.startsWith(lowerMerchant)) {
+    return desc;
+  }
+  return `${merchant} · ${desc}`;
+}
+
 function fmtStatusLabel(status) {
   const map = {
     paid: "Оплачено",
     pending: "Очікує",
     refunded: "Повернено",
-    partially_refunded: "Частк. поверн.",
+    partially_refunded: "Частково повернено",
     declined: "Відхилено",
+    expired: "Прострочено",
   };
   return map[status] || String(status || "—");
 }
@@ -157,13 +251,14 @@ let toastTimer = null;
 function showToast(message, iconName = "check") {
   const box = document.getElementById("bank-toast");
   if (!box) return;
-  box.replaceChildren(
+  setChildren(
+    box,
     createIcon(iconName, 14),
     el("span", { text: message }),
   );
-  box.classList.remove("is-hidden");
+  setVisible(box, true);
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => box.classList.add("is-hidden"), 3400);
+  toastTimer = setTimeout(() => setVisible(box, false), 3400);
 }
 
 // =============================================================================
@@ -248,27 +343,112 @@ async function bankFetch(path, options = {}) {
 // =============================================================================
 let currentUser = null;
 let isAuthGateVisible = false;
+let devHintsEnabled = false;
+let publicStoreUrl = "";
 let activeWorkspaceTab = "overview";
 let activeInvoiceFilter = "all";
+let activeInvoiceSearch = "";
+let activeLedgerFilter = "all";
+let activeLedgerSearch = "";
 let lastDashboardData = null;
+let lastDashboardHash = "";
+let lastSectionHashes = {};
 let lastSeenLedgerId = 0;
 let selectedCardId = null;
+let isLoginInFlight = false;
+let activeDashboardPromise = null;
+let dashboardPollTimer = null;
+let isBootstrapped = false;
+
+const MODAL_IDS = [
+  "webhook-modal",
+  "refund-modal",
+  "topup-modal",
+  "receipt-modal",
+];
 
 function isStaffUser(user) {
   return Boolean(user && (user.role === "admin" || user.role === "operator"));
 }
 
+function isAdminUser(user) {
+  return Boolean(user && user.role === "admin");
+}
+
+function isModalVisible(id) {
+  const modal = document.getElementById(id);
+  return Boolean(
+    modal && !modal.hidden && !modal.classList.contains("is-hidden"),
+  );
+}
+
 function isAnyModalOpen() {
-  const receiptModal = document.getElementById("receipt-modal");
-  const topupModal = document.getElementById("topup-modal");
-  const receiptOpen = receiptModal && !receiptModal.classList.contains("is-hidden");
-  const topupOpen = topupModal && !topupModal.classList.contains("is-hidden");
-  return Boolean(receiptOpen || topupOpen);
+  return MODAL_IDS.some((id) => isModalVisible(id));
+}
+
+function isFormControlFocused() {
+  const active = document.activeElement;
+  if (!active) return false;
+  const tag = active.tagName;
+  return (
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    active.isContentEditable === true
+  );
 }
 
 function closeModalById(id) {
   const modal = document.getElementById(id);
-  if (modal) modal.classList.add("is-hidden");
+  setVisible(modal, false);
+}
+
+function stopDashboardPolling() {
+  if (dashboardPollTimer !== null) {
+    window.clearInterval(dashboardPollTimer);
+    dashboardPollTimer = null;
+  }
+}
+
+function startDashboardPolling() {
+  if (dashboardPollTimer !== null) return;
+  dashboardPollTimer = window.setInterval(() => {
+    if (
+      !currentUser ||
+      isAuthGateVisible ||
+      isAnyModalOpen() ||
+      isFormControlFocused() ||
+      activeDashboardPromise !== null ||
+      document.hidden
+    ) {
+      return;
+    }
+    loadDashboard({ notifyNew: true, isBackground: true });
+  }, 4000);
+}
+
+async function fetchAuthSession() {
+  try {
+    const session = await bankFetch("/api/v1/auth/session");
+    devHintsEnabled = Boolean(session && session.dev_hints_enabled);
+    if (session && session.store_url) {
+      publicStoreUrl = session.store_url;
+    }
+    return session || {
+      authenticated: false,
+      user: null,
+      dev_hints_enabled: false,
+      store_url: "",
+    };
+  } catch {
+    devHintsEnabled = false;
+    return {
+      authenticated: false,
+      user: null,
+      dev_hints_enabled: false,
+      store_url: "",
+    };
+  }
 }
 
 function hydrateStaticChrome(page) {
@@ -296,6 +476,36 @@ function hydrateStaticChrome(page) {
   const closeTopupBtn = document.getElementById("btn-close-topup-modal");
   if (closeTopupBtn) {
     closeTopupBtn.replaceChildren(createIcon("close", 16));
+  }
+
+  const closeRefundBtn = document.getElementById("btn-close-refund-modal");
+  if (closeRefundBtn) {
+    closeRefundBtn.replaceChildren(createIcon("close", 16));
+  }
+
+  const closeWebhookBtn = document.getElementById("btn-close-webhook-modal");
+  if (closeWebhookBtn) {
+    closeWebhookBtn.replaceChildren(createIcon("close", 16));
+  }
+
+  for (const iconHost of document.querySelectorAll("[data-search-icon]")) {
+    iconHost.replaceChildren(createIcon("search", 14));
+  }
+
+  const exportInvoicesBtn = document.getElementById("btn-export-invoices-csv");
+  if (exportInvoicesBtn) {
+    exportInvoicesBtn.replaceChildren(
+      createIcon("download", 14),
+      el("span", { text: "Експорт CSV" }),
+    );
+  }
+
+  const exportLedgerBtn = document.getElementById("btn-export-ledger-csv");
+  if (exportLedgerBtn) {
+    exportLedgerBtn.replaceChildren(
+      createIcon("download", 14),
+      el("span", { text: "Експорт CSV" }),
+    );
   }
 
   if (page === "pay") {
@@ -349,30 +559,57 @@ function switchWorkspaceTab(tabName) {
   }
   for (const panelKey of allowed) {
     const panel = document.getElementById(`panel-${panelKey}`);
-    if (panel) panel.classList.toggle("is-hidden", panelKey !== target);
+    setVisible(panel, panelKey === target);
   }
 }
 
 function updateHeaderAuthState(user) {
   currentUser = user || null;
+  const isAuthed = Boolean(currentUser);
   const badge = document.getElementById("bank-user-badge");
   const logoutBtn = document.getElementById("btn-logout-bank");
   const nav = document.getElementById("bank-workspace-nav");
+  const pushBtn = document.getElementById("btn-enable-push");
+  const refreshBtn = document.getElementById("btn-refresh-bank");
+  const storeLink = document.getElementById("link-back-store");
+  const webhooksTabBtn = document.getElementById("tab-webhooks-btn");
 
   if (badge) {
-    if (currentUser) {
+    if (isAuthed) {
       badge.textContent = `${currentUser.full_name} · ${String(currentUser.role || "").toUpperCase()}`;
-      badge.classList.remove("is-hidden");
     } else {
       badge.textContent = "";
-      badge.classList.add("is-hidden");
+    }
+    setVisible(badge, isAuthed);
+  }
+  setVisible(logoutBtn, isAuthed);
+  setVisible(nav, isAuthed);
+  setVisible(pushBtn, isAuthed);
+  setVisible(refreshBtn, isAuthed);
+  if (pushBtn) {
+    if (isAuthed) {
+      updatePushButtonLabel();
+    } else {
+      pushBtn.classList.remove("bank-pill--pos");
     }
   }
-  if (logoutBtn) {
-    logoutBtn.classList.toggle("is-hidden", !currentUser);
+  if (storeLink) {
+    const targetUrl = storeLink.dataset.storeUrl || publicStoreUrl;
+    if (isAuthed && targetUrl) {
+      storeLink.href = safeHref(targetUrl, "/");
+      storeLink.dataset.storeUrl = targetUrl;
+      setChildren(
+        storeLink,
+        el("span", { text: "До магазину" }),
+        createIcon("arrow-up-right", 14),
+      );
+      setVisible(storeLink, true);
+    } else {
+      setVisible(storeLink, false);
+    }
   }
-  if (nav) {
-    nav.classList.toggle("is-hidden", !currentUser);
+  if (webhooksTabBtn) {
+    setVisible(webhooksTabBtn, isAuthed && isStaffUser(currentUser));
   }
 }
 
@@ -380,7 +617,7 @@ function updateHeaderAuthState(user) {
 // ZERO-XSS LOGIN CARD (DASHBOARD & HOSTED CHECKOUT)
 // =============================================================================
 function buildLoginCard({ title, subtitle, onAuthenticated, wrapCard = true }) {
-  const errorBox = el("div", { className: "pay-error is-hidden" });
+  const errorBox = el("div", { className: "pay-error is-hidden", attrs: { hidden: "" } });
   const emailInput = el("input", {
     className: "auth-input",
     attrs: {
@@ -412,30 +649,34 @@ function buildLoginCard({ title, subtitle, onAuthenticated, wrapCard = true }) {
     passwordInput.focus();
   };
 
-  const devHint = el("div", { className: "dev-hint" }, [
-    el("span", {
-      className: "micro-label",
-      text: "DEV-АКАУНТИ ДЛЯ ЛОКАЛЬНОЇ ПЕРЕВІРКИ",
-    }),
-    el("div", { className: "dev-hint__row" }, [
-      el("span", { text: "Admin · bank.admin@corpusbank.ua" }),
-      el("button", {
-        className: "bank-btn bank-btn--subtle bank-btn--sm",
-        text: "Підставити",
-        attrs: { type: "button" },
-        on: { click: () => fillDevAccount("bank.admin@corpusbank.ua") },
-      }),
-    ]),
-    el("div", { className: "dev-hint__row" }, [
-      el("span", { text: "Client · hmarasvatoslav@gmail.com" }),
-      el("button", {
-        className: "bank-btn bank-btn--subtle bank-btn--sm",
-        text: "Підставити",
-        attrs: { type: "button" },
-        on: { click: () => fillDevAccount("hmarasvatoslav@gmail.com") },
-      }),
-    ]),
-  ]);
+  const devHint = devHintsEnabled
+    ? el("div", { className: "dev-hint" }, [
+        el("span", {
+          className: "micro-label",
+          text: "DEV-АКАУНТИ ДЛЯ ЛОКАЛЬНОЇ ПЕРЕВІРКИ",
+        }),
+        el("div", { className: "dev-hint__row" }, [
+          el("span", { text: "Admin · bank.admin@corpusbank.ua" }),
+          el("button", {
+            className: "bank-btn bank-btn--subtle bank-btn--sm",
+            text: "Підставити",
+            attrs: { type: "button" },
+            on: { click: () => fillDevAccount("bank.admin@corpusbank.ua") },
+          }),
+        ]),
+        el("div", { className: "dev-hint__row" }, [
+          el("span", { text: "Client · hmarasvatoslav@gmail.com" }),
+          el("button", {
+            className: "bank-btn bank-btn--subtle bank-btn--sm",
+            text: "Підставити",
+            attrs: { type: "button" },
+            on: { click: () => fillDevAccount("hmarasvatoslav@gmail.com") },
+          }),
+        ]),
+      ])
+    : null;
+
+  let formSubmitted = false;
 
   const form = el(
     "form",
@@ -444,11 +685,16 @@ function buildLoginCard({ title, subtitle, onAuthenticated, wrapCard = true }) {
       on: {
         submit: async (ev) => {
           ev.preventDefault();
-          if (submitBtn.disabled) return;
-          errorBox.classList.add("is-hidden");
+          ev.stopImmediatePropagation();
+          if (isLoginInFlight || formSubmitted || submitBtn.disabled) return;
+          isLoginInFlight = true;
+          setVisible(errorBox, false);
           errorBox.textContent = "";
           submitBtn.disabled = true;
+          emailInput.readOnly = true;
+          passwordInput.readOnly = true;
           submitBtn.textContent = "Перевірка облікових даних…";
+          let succeeded = false;
           try {
             const res = await bankFetch("/api/v1/auth/login", {
               method: "POST",
@@ -457,15 +703,22 @@ function buildLoginCard({ title, subtitle, onAuthenticated, wrapCard = true }) {
                 password: passwordInput.value,
               },
             });
+            succeeded = true;
+            formSubmitted = true;
             updateHeaderAuthState(res.user);
             showToast(`Вітаємо, ${res.user.full_name}`, "shield");
             await onAuthenticated(res.user);
           } catch (err) {
             errorBox.textContent = err.message || "Помилка входу в CORPUS BANK";
-            errorBox.classList.remove("is-hidden");
+            setVisible(errorBox, true);
           } finally {
-            submitBtn.disabled = false;
-            submitBtn.textContent = "Увійти в CORPUS BANK";
+            isLoginInFlight = false;
+            if (!succeeded) {
+              submitBtn.disabled = false;
+              emailInput.readOnly = false;
+              passwordInput.readOnly = false;
+              submitBtn.textContent = "Увійти в CORPUS BANK";
+            }
           }
         },
       },
@@ -500,29 +753,35 @@ function buildLoginCard({ title, subtitle, onAuthenticated, wrapCard = true }) {
 }
 
 function showDashboardAuthGate() {
+  stopDashboardPolling();
   isAuthGateVisible = true;
+  lastDashboardData = null;
+  lastDashboardHash = "";
+  lastSectionHashes = {};
   updateHeaderAuthState(null);
   const gate = document.getElementById("bank-auth-gate");
   const content = document.getElementById("bank-dashboard-content");
-  if (content) content.classList.add("is-hidden");
+  setVisible(content, false);
   if (!gate) return;
-  gate.replaceChildren(
+  setChildren(
+    gate,
     buildLoginCard({
       title: "Вхід у кабінет CORPUS BANK",
       subtitle:
         "Увійдіть під власним клієнтським або операторським обліковим записом.",
       onAuthenticated: async () => {
         isAuthGateVisible = false;
-        gate.classList.add("is-hidden");
-        gate.replaceChildren();
+        setVisible(gate, false);
+        setChildren(gate);
         await loadDashboard();
       },
     }),
   );
-  gate.classList.remove("is-hidden");
+  setVisible(gate, true);
 }
 
 async function handleLogout(page) {
+  stopDashboardPolling();
   try {
     await bankFetch("/api/v1/auth/logout", { method: "POST" });
   } catch {
@@ -531,14 +790,27 @@ async function handleLogout(page) {
   updateHeaderAuthState(null);
   lastSeenLedgerId = 0;
   lastDashboardData = null;
+  lastDashboardHash = "";
+  lastSectionHashes = {};
   selectedCardId = null;
-  closeModalById("receipt-modal");
-  closeModalById("topup-modal");
+  activeInvoiceFilter = "all";
+  activeInvoiceSearch = "";
+  activeLedgerFilter = "all";
+  activeLedgerSearch = "";
+  const invoiceSearchInput = document.getElementById("bank-invoice-search");
+  if (invoiceSearchInput) invoiceSearchInput.value = "";
+  const ledgerSearchInput = document.getElementById("bank-ledger-search");
+  if (ledgerSearchInput) ledgerSearchInput.value = "";
+  switchWorkspaceTab("overview");
+  for (const modalId of MODAL_IDS) {
+    closeModalById(modalId);
+  }
   showToast("Сесію CORPUS BANK завершено", "logout");
   if (page === "dashboard") {
     showDashboardAuthGate();
   } else if (page === "pay") {
-    await loadHostedCheckout();
+    const root = document.getElementById("pay-root");
+    if (root) showHostedCheckoutAuthGate(root);
   }
 }
 
@@ -609,7 +881,9 @@ function buildReceiptElement(rec) {
     ]),
     el("div", { className: "receipt-paper__row" }, [
       el("span", { className: "receipt-paper__label", text: "Статус:" }),
-      el("strong", { text: fmtStatusLabel(rec.status).toUpperCase() }),
+      el("strong", {
+        text: fmtStatusLabel(getEffectiveInvoiceStatus(rec)).toUpperCase(),
+      }),
     ]),
     el("div", { className: "receipt-paper__row" }, [
       el("span", { className: "receipt-paper__label", text: "Платник:" }),
@@ -654,7 +928,8 @@ function openReceiptModal(invoice) {
   const body = document.getElementById("receipt-modal-body");
   if (!modal || !body) return;
 
-  body.replaceChildren(
+  setChildren(
+    body,
     buildReceiptElement(invoice),
     el("div", { className: "bank-modal__actions" }, [
       el(
@@ -674,7 +949,7 @@ function openReceiptModal(invoice) {
       }),
     ]),
   );
-  modal.classList.remove("is-hidden");
+  setVisible(modal, true);
 }
 
 function openTopupModal(account) {
@@ -682,7 +957,10 @@ function openTopupModal(account) {
   const body = document.getElementById("topup-modal-body");
   if (!modal || !body) return;
 
-  const errorBox = el("div", { className: "pay-error is-hidden" });
+  const errorBox = el("div", {
+    className: "pay-error is-hidden",
+    attrs: { hidden: "" },
+  });
   const amountInput = el("input", {
     className: "auth-input mono",
     attrs: {
@@ -725,11 +1003,11 @@ function openTopupModal(account) {
         submit: async (ev) => {
           ev.preventDefault();
           if (submitBtn.disabled) return;
-          errorBox.classList.add("is-hidden");
+          setVisible(errorBox, false);
           const numericVal = Number(amountInput.value);
           if (!Number.isFinite(numericVal) || numericVal < 100 || numericVal > 250000) {
             errorBox.textContent = "Сума поповнення має бути від 100 до 250 000 ₴.";
-            errorBox.classList.remove("is-hidden");
+            setVisible(errorBox, true);
             return;
           }
 
@@ -752,7 +1030,7 @@ function openTopupModal(account) {
             await loadDashboard();
           } catch (err) {
             errorBox.textContent = err.message || "Помилка поповнення рахунку";
-            errorBox.classList.remove("is-hidden");
+            setVisible(errorBox, true);
           } finally {
             submitBtn.disabled = false;
             submitBtn.replaceChildren(
@@ -796,86 +1074,564 @@ function openTopupModal(account) {
     ],
   );
 
-  body.replaceChildren(form);
-  modal.classList.remove("is-hidden");
+  setChildren(body, form);
+  setVisible(modal, true);
   amountInput.focus();
+}
+
+function openRefundModal(inv) {
+  const modal = document.getElementById("refund-modal");
+  const body = document.getElementById("refund-modal-body");
+  if (!modal || !body) return;
+
+  const remainingKopecks = getRemainingRefundableKopecks(inv);
+  const remainingAmount = fromKopecks(remainingKopecks);
+  if (remainingKopecks <= 0) {
+    showToast("За цим інвойсом немає доступної суми до повернення", "close");
+    return;
+  }
+
+  const errorBox = el("div", {
+    className: "pay-error is-hidden",
+    attrs: { hidden: "" },
+  });
+  const amountInput = el("input", {
+    className: "auth-input mono",
+    attrs: {
+      type: "number",
+      name: "amount",
+      min: "0.01",
+      max: remainingAmount.toFixed(2),
+      step: "0.01",
+      value: remainingAmount.toFixed(2),
+      required: "required",
+    },
+  });
+  const reasonInput = el("input", {
+    className: "auth-input",
+    attrs: {
+      type: "text",
+      name: "reason",
+      maxlength: "300",
+      value: "Повернення коштів адміністратором CORPUS BANK",
+      placeholder: "Вкажіть причину повернення…",
+      required: "required",
+    },
+  });
+  const submitBtn = el(
+    "button",
+    {
+      className: "bank-btn bank-btn--rust bank-btn--full",
+      attrs: { type: "submit" },
+    },
+    [createIcon("refund", 14), el("span", { text: "Провести повернення" })],
+  );
+
+  let pendingIdemKey = generateClientIdempotencyKey("admin-ref");
+  amountInput.addEventListener("input", () => {
+    pendingIdemKey = generateClientIdempotencyKey("admin-ref");
+  });
+
+  const pctPresets = [
+    { label: "25%", ratio: 0.25 },
+    { label: "50%", ratio: 0.5 },
+    { label: "100% (Решта)", ratio: 1.0 },
+  ].map((preset) =>
+    el("button", {
+      className: "bank-btn bank-btn--subtle bank-btn--sm mono",
+      text: preset.label,
+      attrs: { type: "button" },
+      on: {
+        click: () => {
+          const valKopecks =
+            preset.ratio === 1.0
+              ? remainingKopecks
+              : Math.max(1, Math.round(remainingKopecks * preset.ratio));
+          amountInput.value = fromKopecks(valKopecks).toFixed(2);
+          pendingIdemKey = generateClientIdempotencyKey("admin-ref");
+        },
+      },
+    }),
+  );
+
+  const form = el(
+    "form",
+    {
+      className: "auth-form",
+      on: {
+        submit: async (ev) => {
+          ev.preventDefault();
+          if (submitBtn.disabled) return;
+          setVisible(errorBox, false);
+
+          const rawAmount = Number(amountInput.value);
+          const reqKopecks = Math.round(rawAmount * 100);
+          if (
+            !Number.isFinite(rawAmount) ||
+            reqKopecks <= 0 ||
+            reqKopecks > remainingKopecks
+          ) {
+            errorBox.textContent = `Сума повернення має бути від 0.01 до ${fmtUAH(remainingAmount)}.`;
+            setVisible(errorBox, true);
+            return;
+          }
+          const cleanReason = reasonInput.value.trim();
+          if (!cleanReason) {
+            errorBox.textContent = "Вкажіть причину повернення коштів.";
+            setVisible(errorBox, true);
+            return;
+          }
+
+          submitBtn.disabled = true;
+          submitBtn.textContent = "Проведення повернення у ledger…";
+          try {
+            const res = await bankFetch(
+              `/api/v1/admin/invoices/${encodeURIComponent(inv.invoice_id)}/refund`,
+              {
+                method: "POST",
+                body: {
+                  amount: fromKopecks(reqKopecks).toFixed(2),
+                  reason: cleanReason,
+                  idempotency_key: pendingIdemKey,
+                },
+              },
+            );
+            closeModalById("refund-modal");
+            showToast(
+              `Повернено ${fmtUAH(res.amount)} за замовленням №${inv.external_order_id}`,
+              "check",
+            );
+            fireMacNotification(
+              `CORPUS BANK · Повернення ${fmtUAH(res.amount)}`,
+              `Замовлення №${inv.external_order_id} · Залишок до повернення: ${fmtUAH(res.remaining_amount)}`,
+            );
+            await loadDashboard();
+          } catch (err) {
+            errorBox.textContent = err.message || "Помилка повернення коштів";
+            setVisible(errorBox, true);
+          } finally {
+            submitBtn.disabled = false;
+            submitBtn.replaceChildren(
+              createIcon("refund", 14),
+              el("span", { text: "Провести повернення" }),
+            );
+          }
+        },
+      },
+    },
+    [
+      el("div", { className: "pay-summary" }, [
+        el("span", {
+          className: "micro-label",
+          text: `${inv.merchant_name || "CORPUS TERRAE"} · ЗАМОВЛЕННЯ №${inv.external_order_id}`,
+        }),
+        el("div", {
+          className: "pay-card-option__title",
+          text: inv.payer_name
+            ? `${inv.payer_name}${inv.card_last4 ? ` · •••• ${inv.card_last4}` : ""}`
+            : inv.customer_email || "Платник CORPUS BANK",
+        }),
+        el("div", {
+          className: "pay-card-option__meta",
+          text: `UUID: ${inv.invoice_id}`,
+        }),
+      ]),
+      el("div", { className: "refund-summary-grid" }, [
+        el("div", { className: "refund-summary-cell" }, [
+          el("span", {
+            className: "refund-summary-cell__label",
+            text: "Оплачено",
+          }),
+          el("span", {
+            className: "refund-summary-cell__value",
+            text: fmtUAH(inv.amount),
+          }),
+        ]),
+        el("div", { className: "refund-summary-cell" }, [
+          el("span", {
+            className: "refund-summary-cell__label",
+            text: "Вже повернено",
+          }),
+          el("span", {
+            className: "refund-summary-cell__value",
+            text: fmtUAH(inv.refunded_amount),
+          }),
+        ]),
+        el("div", { className: "refund-summary-cell" }, [
+          el("span", {
+            className: "refund-summary-cell__label",
+            text: "Доступно до повернення",
+          }),
+          el("span", {
+            className:
+              "refund-summary-cell__value refund-summary-cell__value--accent",
+            text: fmtUAH(remainingAmount),
+          }),
+        ]),
+      ]),
+      errorBox,
+      el("div", { className: "auth-field" }, [
+        el("label", { text: "Швидкий розподіл" }),
+        el("div", { className: "topup-presets" }, pctPresets),
+      ]),
+      el("div", { className: "auth-field" }, [
+        el("label", {
+          text: `Сума повернення (${inv.currency || "UAH"}, максимум ${remainingAmount.toFixed(2)})`,
+        }),
+        amountInput,
+      ]),
+      el("div", { className: "auth-field" }, [
+        el("label", { text: "Причина повернення (аудит Ledger & Webhook)" }),
+        reasonInput,
+      ]),
+      el("div", { className: "bank-modal__actions" }, [
+        el("button", {
+          className: "bank-btn bank-btn--subtle",
+          text: "Скасувати",
+          attrs: { type: "button" },
+          on: { click: () => closeModalById("refund-modal") },
+        }),
+        submitBtn,
+      ]),
+    ],
+  );
+
+  setChildren(body, form);
+  setVisible(modal, true);
+  amountInput.focus();
+}
+
+function openWebhookModal(wh) {
+  const modal = document.getElementById("webhook-modal");
+  const body = document.getElementById("webhook-modal-body");
+  if (!modal || !body) return;
+
+  const isOk = wh.http_status >= 200 && wh.http_status < 300;
+  const isFailed = !wh.http_status || wh.http_status === 0 || wh.http_status >= 400;
+  const canRetry = isAdminUser(currentUser);
+  const statusBanner = el("div", {
+    className: "webhook-retry-result is-hidden",
+    attrs: { hidden: "" },
+  });
+  const errorBox = el("div", {
+    className: "pay-error is-hidden",
+    attrs: { hidden: "" },
+  });
+
+  const retryBtn = canRetry
+    ? el(
+        "button",
+        {
+          className: isFailed
+            ? "bank-btn bank-btn--rust"
+            : "bank-btn bank-btn--primary",
+          attrs: { type: "button" },
+          on: {
+            click: async () => {
+              if (retryBtn.disabled) return;
+              setVisible(errorBox, false);
+              setVisible(statusBanner, false);
+              retryBtn.disabled = true;
+              retryBtn.textContent = "Надсилання HMAC-вебхука…";
+              try {
+                const res = await bankFetch(
+                  `/api/v1/admin/webhooks/${encodeURIComponent(wh.id)}/retry`,
+                  { method: "POST" },
+                );
+                const delivered = Boolean(res.delivered);
+                statusBanner.className = delivered
+                  ? "webhook-retry-result"
+                  : "webhook-retry-result webhook-retry-result--warn";
+                setChildren(
+                  statusBanner,
+                  createIcon(delivered ? "check" : "webhook", 14),
+                  el("span", {
+                    text: delivered
+                      ? `Доставлено! Нова спроба #${res.delivery_id} · HTTP ${res.http_status}`
+                      : `Спробу #${res.delivery_id} зафіксовано (HTTP ${res.http_status ?? 0}) · поставлено в Outbox для воркера`,
+                  }),
+                );
+                setVisible(statusBanner, true);
+                showToast(
+                  delivered
+                    ? `Вебхук ${res.event_type} доставлено (HTTP ${res.http_status})`
+                    : `Повтор вебхука ${res.event_type}: HTTP ${res.http_status ?? 0}`,
+                  delivered ? "check" : "webhook",
+                );
+                await loadDashboard();
+              } catch (err) {
+                errorBox.textContent =
+                  err.message || "Не вдалося повторити доставку вебхука";
+                setVisible(errorBox, true);
+              } finally {
+                retryBtn.disabled = false;
+                retryBtn.replaceChildren(
+                  createIcon("refresh", 14),
+                  el("span", { text: "Повторити доставку" }),
+                );
+              }
+            },
+          },
+        },
+        [createIcon("refresh", 14), el("span", { text: "Повторити доставку" })],
+      )
+    : null;
+
+  const detailRows = [
+    el("div", { className: "webhook-detail-row" }, [
+      el("span", { className: "webhook-detail-row__label", text: "Подія" }),
+      el("div", { className: "webhook-detail-row__value" }, [
+        el("strong", { className: "mono", text: wh.event_type }),
+        el("span", {
+          className: `status-badge ${isOk ? "status-badge--ok" : "status-badge--declined"}`,
+          text: `HTTP ${wh.http_status ?? "ERR"} · ${wh.attempts}x`,
+        }),
+      ]),
+    ]),
+    el("div", { className: "webhook-detail-row" }, [
+      el("span", { className: "webhook-detail-row__label", text: "Delivery ID" }),
+      el("div", { className: "webhook-detail-row__value mono", text: `#${wh.id}` }),
+    ]),
+    el("div", { className: "webhook-detail-row" }, [
+      el("span", { className: "webhook-detail-row__label", text: "Інвойс UUID" }),
+      el("div", { className: "webhook-detail-row__value mono" }, [
+        el("span", { text: wh.invoice_id || "—" }),
+        wh.invoice_id
+          ? buildCopyButton({
+              text: wh.invoice_id,
+              label: "UUID",
+              toastMessage: `Invoice UUID ${wh.invoice_id} скопійовано`,
+            })
+          : null,
+      ]),
+    ]),
+    el("div", { className: "webhook-detail-row" }, [
+      el("span", { className: "webhook-detail-row__label", text: "Цільовий URL" }),
+      el("div", {
+        className: "webhook-detail-row__value mono",
+        text: wh.target_url || "—",
+      }),
+    ]),
+    el("div", { className: "webhook-detail-row" }, [
+      el("span", {
+        className: "webhook-detail-row__label",
+        text: "HMAC-SHA256",
+      }),
+      el("div", {
+        className: "webhook-detail-row__value mono",
+        text: wh.signature_preview || "—",
+      }),
+    ]),
+    el("div", { className: "webhook-detail-row" }, [
+      el("span", { className: "webhook-detail-row__label", text: "Час спроби" }),
+      el("div", {
+        className: "webhook-detail-row__value mono",
+        text: fmtTime(wh.created_at),
+        attrs: { title: wh.created_at || "" },
+      }),
+    ]),
+  ];
+
+  const responseSection = wh.response_body
+    ? el("div", { className: "auth-field" }, [
+        el("label", { text: "Відповідь / діагностика отримувача" }),
+        el("pre", { className: "webhook-response-box", text: wh.response_body }),
+      ])
+    : null;
+
+  setChildren(
+    body,
+    statusBanner,
+    errorBox,
+    el("div", { className: "webhook-detail-list" }, detailRows),
+    responseSection,
+    el("div", { className: "bank-modal__actions" }, [
+      retryBtn,
+      el("button", {
+        className: "bank-btn bank-btn--subtle",
+        text: "Закрити",
+        attrs: { type: "button" },
+        on: { click: () => closeModalById("webhook-modal") },
+      }),
+    ]),
+  );
+  setVisible(modal, true);
 }
 
 // =============================================================================
 // DASHBOARD PAGE (/)
 // =============================================================================
-async function loadDashboard({ notifyNew = false } = {}) {
-  try {
-    const data = await bankFetch("/api/v1/dashboard");
-    lastDashboardData = data;
-    isAuthGateVisible = false;
-    updateHeaderAuthState(data.current_user || currentUser);
+function buildDashboardFingerprint(data) {
+  return JSON.stringify({
+    scope: data.scope || "",
+    user: data.current_user || null,
+    accounts: data.accounts || [],
+    invoices: data.invoices || [],
+    ledger: data.ledger || [],
+    ledger_checksum: data.ledger_checksum || 0,
+    webhooks: data.webhooks || [],
+    store_url: data.store_url || "",
+  });
+}
 
-    const gate = document.getElementById("bank-auth-gate");
-    const content = document.getElementById("bank-dashboard-content");
-    if (gate) gate.classList.add("is-hidden");
-    if (content) content.classList.remove("is-hidden");
-
-    const storeLink = document.getElementById("link-back-store");
-    if (storeLink && data.store_url) {
-      storeLink.href = safeHref(data.store_url, "/");
-      storeLink.replaceChildren(
-        el("span", { text: "До магазину" }),
-        createIcon("arrow-up-right", 14),
-      );
-      storeLink.classList.remove("is-hidden");
-    }
-
-    const canSeeWebhooks = isStaffUser(currentUser);
-    const webhooksTabBtn = document.getElementById("tab-webhooks-btn");
-    if (webhooksTabBtn) {
-      webhooksTabBtn.classList.toggle("is-hidden", !canSeeWebhooks);
-    }
-    if (!canSeeWebhooks && activeWorkspaceTab === "webhooks") {
-      switchWorkspaceTab("overview");
-    }
-
-    renderWorkspaceNavLabels({
-      invoicesCount: (data.invoices || []).length,
-      webhooksCount: (data.webhooks || []).length,
-    });
-
-    renderKpiHeroStrip(data);
-    renderChecksumBadge(data.ledger_checksum);
-    renderDashboardCards(data.accounts || []);
-    renderRecentActivity(data.ledger || []);
-    renderDashboardInvoices(data.invoices || []);
-    renderDashboardLedger(data.ledger || [], data.ledger_checksum);
-    renderDashboardWebhooks(data.webhooks || []);
-
-    const custEntries = (data.ledger || []).filter(
-      (e) => e.account_type === "customer",
-    );
-    if (custEntries.length) {
-      const maxId = Math.max(...custEntries.map((e) => e.id));
-      if (notifyNew && lastSeenLedgerId > 0 && maxId > lastSeenLedgerId) {
-        const fresh = custEntries
-          .filter((e) => e.id > lastSeenLedgerId)
-          .reverse();
-        for (const ev of fresh) {
-          const sign = ev.entry_type === "credit" ? "+" : "−";
-          fireMacNotification(
-            `CORPUS BANK · ${sign}${fmtUAH(ev.amount)}`,
-            `${ev.description} · Залишок: ${fmtUAH(ev.balance_after)}`,
-          );
-        }
-      }
-      lastSeenLedgerId = maxId;
-    }
-  } catch (err) {
-    if (err.status === 401) {
-      if (!isAuthGateVisible) {
-        showDashboardAuthGate();
-      }
+async function loadDashboard({ notifyNew = false, isBackground = false } = {}) {
+  if (isBackground) {
+    if (
+      activeDashboardPromise !== null ||
+      isAuthGateVisible ||
+      !currentUser ||
+      isAnyModalOpen() ||
+      isFormControlFocused() ||
+      document.hidden
+    ) {
       return;
     }
-    showToast(err.message || "Помилка завантаження дашборду", "close");
+  } else if (activeDashboardPromise !== null) {
+    return activeDashboardPromise;
   }
+
+  const runFetch = async () => {
+    try {
+      const data = await bankFetch("/api/v1/dashboard");
+      if (isBackground && (isAuthGateVisible || !currentUser)) {
+        return;
+      }
+
+      lastDashboardData = data;
+      isAuthGateVisible = false;
+      if (data.store_url) {
+        publicStoreUrl = data.store_url;
+      }
+
+      const nextHash = buildDashboardFingerprint(data);
+      const isInitialRender = lastDashboardHash === "";
+      const hasDataChanged = nextHash !== lastDashboardHash;
+
+      if (isInitialRender || !isBackground) {
+        updateHeaderAuthState(data.current_user || currentUser);
+      }
+
+      const gate = document.getElementById("bank-auth-gate");
+      const content = document.getElementById("bank-dashboard-content");
+      setVisible(gate, false);
+      setVisible(content, true);
+
+      const canSeeWebhooks = isStaffUser(currentUser);
+      const webhooksTabBtn = document.getElementById("tab-webhooks-btn");
+      setVisible(webhooksTabBtn, canSeeWebhooks);
+      if (!canSeeWebhooks && activeWorkspaceTab === "webhooks") {
+        switchWorkspaceTab("overview");
+      }
+
+      if (hasDataChanged) {
+        const accounts = data.accounts || [];
+        const invoices = data.invoices || [];
+        const ledger = data.ledger || [];
+        const webhooks = data.webhooks || [];
+        const userRole = currentUser ? currentUser.role : "";
+
+        const navHash = JSON.stringify({
+          invoicesCount: invoices.length,
+          webhooksCount: webhooks.length,
+        });
+        if (navHash !== lastSectionHashes.nav) {
+          renderWorkspaceNavLabels({
+            invoicesCount: invoices.length,
+            webhooksCount: webhooks.length,
+          });
+          lastSectionHashes.nav = navHash;
+        }
+
+        const kpiHash = JSON.stringify({
+          accounts,
+          invoices,
+          ledger_checksum: data.ledger_checksum,
+        });
+        if (kpiHash !== lastSectionHashes.kpi) {
+          renderKpiHeroStrip(data);
+          lastSectionHashes.kpi = kpiHash;
+        }
+
+        const checksumHash = String(data.ledger_checksum);
+        if (checksumHash !== lastSectionHashes.checksum) {
+          renderChecksumBadge(data.ledger_checksum);
+          lastSectionHashes.checksum = checksumHash;
+        }
+
+        const cardsHash = JSON.stringify({ accounts, userRole });
+        if (cardsHash !== lastSectionHashes.cards) {
+          renderDashboardCards(accounts);
+          lastSectionHashes.cards = cardsHash;
+        }
+
+        const ledgerHash = JSON.stringify({
+          ledger,
+          ledger_checksum: data.ledger_checksum,
+          userRole,
+        });
+        if (ledgerHash !== lastSectionHashes.ledger) {
+          renderRecentActivity(ledger);
+          renderDashboardLedger(ledger, data.ledger_checksum);
+          lastSectionHashes.ledger = ledgerHash;
+        }
+
+        const invoicesHash = JSON.stringify({
+          invoices,
+          scope: data.scope || "",
+          userRole,
+        });
+        if (invoicesHash !== lastSectionHashes.invoices) {
+          renderDashboardInvoices(invoices);
+          lastSectionHashes.invoices = invoicesHash;
+        }
+
+        const webhooksHash = JSON.stringify({ webhooks, userRole });
+        if (webhooksHash !== lastSectionHashes.webhooks) {
+          renderDashboardWebhooks(webhooks);
+          lastSectionHashes.webhooks = webhooksHash;
+        }
+
+        lastDashboardHash = nextHash;
+      }
+
+      const custEntries = (data.ledger || []).filter(
+        (e) => e.account_type === "customer",
+      );
+      if (custEntries.length) {
+        const maxId = Math.max(...custEntries.map((e) => e.id));
+        if (notifyNew && lastSeenLedgerId > 0 && maxId > lastSeenLedgerId) {
+          const fresh = custEntries
+            .filter((e) => e.id > lastSeenLedgerId)
+            .reverse();
+          for (const ev of fresh) {
+            const sign = ev.entry_type === "credit" ? "+" : "−";
+            fireMacNotification(
+              `CORPUS BANK · ${sign}${fmtUAH(ev.amount)}`,
+              `${ev.description} · Залишок: ${fmtUAH(ev.balance_after)}`,
+            );
+          }
+        }
+        lastSeenLedgerId = maxId;
+      }
+
+      startDashboardPolling();
+    } catch (err) {
+      if (err.status === 401) {
+        if (!isAuthGateVisible) {
+          showDashboardAuthGate();
+        }
+        return;
+      }
+      if (!isBackground) {
+        showToast(err.message || "Помилка завантаження дашборду", "close");
+      }
+    }
+  };
+
+  activeDashboardPromise = runFetch().finally(() => {
+    activeDashboardPromise = null;
+  });
+  return activeDashboardPromise;
 }
 
 function renderChecksumBadge(ledgerChecksum) {
@@ -903,19 +1659,25 @@ function renderKpiHeroStrip(data) {
   const customerAccounts = accounts.filter((a) => a.account_type !== "merchant");
   const merchantAccounts = accounts.filter((a) => a.account_type === "merchant");
 
-  const availableTotal = customerAccounts.reduce(
-    (sum, a) => sum + Number(a.balance || 0),
-    0,
+  const availableTotal = fromKopecks(
+    customerAccounts.reduce((sum, a) => sum + toKopecks(a.balance), 0),
   );
-  const merchantTotal = merchantAccounts.reduce(
-    (sum, a) => sum + Number(a.balance || 0),
-    0,
+  const merchantTotal = fromKopecks(
+    merchantAccounts.reduce((sum, a) => sum + toKopecks(a.balance), 0),
   );
   const paidInvoices = invoices.filter((i) => i.status === "paid");
   const pendingInvoices = invoices.filter((i) => i.status === "pending");
-  const paidVolume = paidInvoices.reduce(
-    (sum, i) => sum + Number(i.amount || 0),
-    0,
+  const partialRefundCount = paidInvoices.filter(
+    (i) => Number(i.refunded_amount || 0) > 0,
+  ).length;
+  const paidVolume = fromKopecks(
+    paidInvoices.reduce((sum, i) => {
+      const netKopecks = Math.max(
+        0,
+        toKopecks(i.amount) - toKopecks(i.refunded_amount),
+      );
+      return sum + netKopecks;
+    }, 0),
   );
 
   const cards = customerAccounts.filter((a) => Boolean(a.card_id));
@@ -953,7 +1715,9 @@ function renderKpiHeroStrip(data) {
         className: "bank-kpi-cell__sub",
         text: hasMerchant
           ? "CORPUS TERRAE LLC · Settlement"
-          : `${paidInvoices.length} підтверджених оплат`,
+          : partialRefundCount > 0
+            ? `${paidInvoices.length} оплат (${partialRefundCount} частк. поверн.) · нетто`
+            : `${paidInvoices.length} підтверджених оплат`,
       }),
     ]),
     el("article", { className: "bank-kpi-cell" }, [
@@ -1155,7 +1919,9 @@ function renderRecentActivity(entries) {
   const container = document.getElementById("bank-recent-activity");
   if (!container) return;
 
-  const recent = entries.slice(0, 8);
+  const recent = entries
+    .filter((entry) => entry.account_type !== "treasury")
+    .slice(0, 8);
   if (!recent.length) {
     container.replaceChildren(
       el("div", { className: "bank-empty" }, [
@@ -1205,9 +1971,96 @@ function renderRecentActivity(entries) {
 function matchesInvoiceFilter(inv, filterKey) {
   if (filterKey === "all") return true;
   if (filterKey === "refunded") {
-    return inv.status === "refunded" || inv.status === "partially_refunded";
+    return (
+      inv.status === "refunded" ||
+      inv.status === "partially_refunded" ||
+      Number(inv.refunded_amount || 0) > 0
+    );
   }
   return inv.status === filterKey;
+}
+
+function matchesInvoiceSearch(inv, rawQuery) {
+  const q = String(rawQuery || "").trim().toLowerCase();
+  if (!q) return true;
+  const qNoPrefix = q.replace(/^[№#]+/, "");
+  const fields = [
+    inv.external_order_id,
+    `№${inv.external_order_id || ""}`,
+    inv.invoice_id,
+    inv.customer_email,
+    inv.payer_name,
+    inv.card_last4,
+    inv.bank_receipt_code,
+    inv.merchant_name,
+    inv.description,
+  ];
+  return fields.some((field) => {
+    const text = String(field || "").toLowerCase();
+    return text.includes(q) || (qNoPrefix && text.includes(qNoPrefix));
+  });
+}
+
+function getFilteredInvoices(invoices) {
+  return invoices.filter(
+    (inv) =>
+      matchesInvoiceFilter(inv, activeInvoiceFilter) &&
+      matchesInvoiceSearch(inv, activeInvoiceSearch),
+  );
+}
+
+function exportInvoicesCsv() {
+  const allInvoices = (lastDashboardData && lastDashboardData.invoices) || [];
+  const filtered = getFilteredInvoices(allInvoices);
+  if (!filtered.length) {
+    showToast("Немає інвойсів для експорту в CSV", "invoices");
+    return;
+  }
+  const headers = [
+    "invoice_id",
+    "external_order_id",
+    "merchant_name",
+    "description",
+    "status",
+    "effective_status",
+    "amount",
+    "refunded_amount",
+    "remaining_refundable",
+    "currency",
+    "payer_name",
+    "customer_email",
+    "card_last4",
+    "bank_receipt_code",
+    "decline_reason",
+    "created_at",
+    "paid_at",
+    "refunded_at",
+  ];
+  const rows = filtered.map((inv) => [
+    inv.invoice_id || "",
+    inv.external_order_id || "",
+    inv.merchant_name || "",
+    inv.description || "",
+    inv.status || "",
+    getEffectiveInvoiceStatus(inv),
+    Number(inv.amount || 0).toFixed(2),
+    Number(inv.refunded_amount || 0).toFixed(2),
+    fromKopecks(getRemainingRefundableKopecks(inv)).toFixed(2),
+    inv.currency || "UAH",
+    inv.payer_name || "",
+    inv.customer_email || "",
+    inv.card_last4 || "",
+    inv.bank_receipt_code || "",
+    inv.decline_reason || "",
+    inv.created_at || "",
+    inv.paid_at || "",
+    inv.refunded_at || "",
+  ]);
+  downloadSafeCsv("corpus-bank-invoices.csv", headers, rows);
+  showToast(
+    `Експортовано ${filtered.length} інвойсів у corpus-bank-invoices.csv`,
+    "download",
+  );
 }
 
 function renderDashboardInvoices(invoices) {
@@ -1223,10 +2076,16 @@ function renderDashboardInvoices(invoices) {
     { key: "declined", label: "Відхилені" },
   ];
 
+  const searchMatched = invoices.filter((inv) =>
+    matchesInvoiceSearch(inv, activeInvoiceSearch),
+  );
+
   if (filtersHost) {
     filtersHost.replaceChildren(
       ...filterDefs.map((f) => {
-        const count = invoices.filter((inv) => matchesInvoiceFilter(inv, f.key)).length;
+        const count = searchMatched.filter((inv) =>
+          matchesInvoiceFilter(inv, f.key),
+        ).length;
         const isActive = activeInvoiceFilter === f.key;
         return el(
           "button",
@@ -1249,11 +2108,12 @@ function renderDashboardInvoices(invoices) {
     );
   }
 
-  const filtered = invoices.filter((inv) =>
+  const filtered = searchMatched.filter((inv) =>
     matchesInvoiceFilter(inv, activeInvoiceFilter),
   );
 
   if (!filtered.length) {
+    const hasSearch = activeInvoiceSearch.trim().length > 0;
     container.replaceChildren(
       el("div", { className: "bank-empty" }, [
         createIcon("invoices", 24),
@@ -1262,19 +2122,24 @@ function renderDashboardInvoices(invoices) {
           text:
             invoices.length === 0
               ? "Інвойсів ще немає"
-              : "За цим фільтром інвойсів не знайдено",
+              : "За цим фільтром або запитом інвойсів не знайдено",
         }),
         el("p", {
           className: "bank-muted",
           text:
             invoices.length === 0
               ? "Оформіть замовлення в CORPUS TERRAE та оберіть оплату через CORPUS BANK."
-              : "Спробуйте перемкнути фільтр на «Усі», щоб побачити повну історію рахунків.",
+              : hasSearch
+                ? "Спробуйте змінити пошуковий запит або перемкнути статусний фільтр на «Усі»."
+                : "Спробуйте перемкнути фільтр на «Усі», щоб побачити повну історію рахунків.",
         }),
       ]),
     );
     return;
   }
+
+  const canAdminRefund =
+    lastDashboardData?.scope === "admin" && isAdminUser(currentUser);
 
   const tbodyRows = filtered.map((inv) => {
     const actionNodes = [];
@@ -1288,6 +2153,24 @@ function renderDashboardInvoices(invoices) {
             on: { click: (ev) => ev.stopPropagation() },
           },
           [el("span", { text: "Оплатити" }), createIcon("arrow-up-right", 13)],
+        ),
+      );
+    }
+    if (canAdminRefund && getRemainingRefundableKopecks(inv) > 0) {
+      actionNodes.push(
+        el(
+          "button",
+          {
+            className: "bank-btn bank-btn--danger bank-btn--sm",
+            attrs: { type: "button", title: "Провести часткове або повне повернення" },
+            on: {
+              click: (ev) => {
+                ev.stopPropagation();
+                openRefundModal(inv);
+              },
+            },
+          },
+          [createIcon("refund", 13), el("span", { text: "Повернення" })],
         ),
       );
     }
@@ -1310,6 +2193,8 @@ function renderDashboardInvoices(invoices) {
       );
     }
 
+    const effectiveStatus = getEffectiveInvoiceStatus(inv);
+
     const row = el(
       "tr",
       {
@@ -1323,7 +2208,7 @@ function renderDashboardInvoices(invoices) {
           el("strong", { text: `№${inv.external_order_id}` }),
           el("span", {
             className: "table-sub",
-            text: `${inv.merchant_name} · ${inv.description || "Оплата замовлення"}`,
+            text: formatInvoiceSubtitle(inv),
           }),
           inv.decline_reason
             ? el("span", {
@@ -1333,18 +2218,23 @@ function renderDashboardInvoices(invoices) {
             : null,
         ]),
         el("td", {}, [
-          el("span", { text: inv.payer_name || "—" }),
+          el("span", { text: inv.payer_name || inv.customer_email || "—" }),
           inv.card_last4
             ? el("span", {
                 className: "table-sub mono",
                 text: `•••• ${inv.card_last4}`,
               })
-            : null,
+            : inv.payer_name && inv.customer_email
+              ? el("span", {
+                  className: "table-sub mono",
+                  text: inv.customer_email,
+                })
+              : null,
         ]),
         el("td", {}, [
           el("span", {
-            className: `status-badge status-badge--${inv.status}`,
-            text: fmtStatusLabel(inv.status),
+            className: `status-badge status-badge--${effectiveStatus}`,
+            text: fmtStatusLabel(effectiveStatus),
           }),
         ]),
         el("td", {
@@ -1360,7 +2250,9 @@ function renderDashboardInvoices(invoices) {
               })
             : null,
         ]),
-        el("td", { className: "col-actions" }, actionNodes),
+        el("td", { className: "col-actions" }, [
+          el("div", { className: "table-actions-group" }, actionNodes),
+        ]),
       ],
     );
     return row;
@@ -1385,16 +2277,134 @@ function renderDashboardInvoices(invoices) {
   );
 }
 
+function matchesLedgerFilter(entry, filterKey) {
+  if (filterKey === "all") return true;
+  if (filterKey === "debit") return entry.entry_type === "debit";
+  if (filterKey === "credit") return entry.entry_type === "credit";
+  if (filterKey === "treasury") return entry.account_type === "treasury";
+  return true;
+}
+
+function matchesLedgerSearch(entry, rawQuery) {
+  const q = String(rawQuery || "").trim().toLowerCase();
+  if (!q) return true;
+  const fields = [
+    entry.tx_group_id,
+    entry.owner_name,
+    entry.account_type,
+    entry.entry_type,
+    entry.description,
+    String(entry.id || ""),
+  ];
+  return fields.some((field) => String(field || "").toLowerCase().includes(q));
+}
+
+function getFilteredLedger(entries) {
+  return entries.filter(
+    (entry) =>
+      matchesLedgerFilter(entry, activeLedgerFilter) &&
+      matchesLedgerSearch(entry, activeLedgerSearch),
+  );
+}
+
+function exportLedgerCsv() {
+  const allEntries = (lastDashboardData && lastDashboardData.ledger) || [];
+  const filtered = getFilteredLedger(allEntries);
+  if (!filtered.length) {
+    showToast("Немає проводок для експорту в CSV", "ledger");
+    return;
+  }
+  const headers = [
+    "id",
+    "tx_group_id",
+    "owner_name",
+    "account_type",
+    "entry_type",
+    "amount",
+    "signed_amount",
+    "balance_after",
+    "description",
+    "created_at",
+  ];
+  const rows = filtered.map((entry) => [
+    entry.id,
+    entry.tx_group_id || "",
+    entry.owner_name || "",
+    entry.account_type || "",
+    entry.entry_type || "",
+    Number(entry.amount || 0).toFixed(2),
+    Number(entry.signed_amount || 0).toFixed(2),
+    Number(entry.balance_after || 0).toFixed(2),
+    entry.description || "",
+    entry.created_at || "",
+  ]);
+  downloadSafeCsv("corpus-bank-ledger.csv", headers, rows);
+  showToast(
+    `Експортовано ${filtered.length} проводок у corpus-bank-ledger.csv`,
+    "download",
+  );
+}
+
 function renderDashboardLedger(entries, ledgerChecksum) {
+  const filtersHost = document.getElementById("bank-ledger-filters");
   const verifyHost = document.getElementById("bank-ledger-verify-bar");
   const container = document.getElementById("bank-ledger-container");
   if (!container) return;
 
   const val = Number(ledgerChecksum || 0);
   const isBalanced = Math.abs(val) < 0.005;
+  const staffView = isStaffUser(currentUser);
+
+  const ledgerFilterDefs = [
+    { key: "all", label: "Усі" },
+    { key: "debit", label: "DEBIT" },
+    { key: "credit", label: "CREDIT" },
+    { key: "treasury", label: "TREASURY" },
+  ];
+
+  const searchMatched = entries.filter((entry) =>
+    matchesLedgerSearch(entry, activeLedgerSearch),
+  );
+
+  if (filtersHost) {
+    filtersHost.replaceChildren(
+      ...ledgerFilterDefs.map((f) => {
+        const count = searchMatched.filter((entry) =>
+          matchesLedgerFilter(entry, f.key),
+        ).length;
+        const isActive = activeLedgerFilter === f.key;
+        return el(
+          "button",
+          {
+            className: `filter-pill${isActive ? " is-active" : ""}`,
+            attrs: { type: "button" },
+            on: {
+              click: () => {
+                activeLedgerFilter = f.key;
+                renderDashboardLedger(entries, ledgerChecksum);
+              },
+            },
+          },
+          [
+            el("span", { text: f.label }),
+            el("span", { className: "filter-pill__count", text: String(count) }),
+          ],
+        );
+      }),
+    );
+  }
+
+  const filtered = searchMatched.filter((entry) =>
+    matchesLedgerFilter(entry, activeLedgerFilter),
+  );
 
   if (verifyHost) {
-    verifyHost.replaceChildren(
+    const countLabel =
+      filtered.length === entries.length
+        ? `${entries.length} проводок`
+        : `${filtered.length} з ${entries.length} проводок`;
+    setChildren(
+      verifyHost,
       el(
         "div",
         {
@@ -1405,44 +2415,60 @@ function renderDashboardLedger(entries, ledgerChecksum) {
             createIcon(isBalanced ? "shield" : "close", 16),
             el("span", {
               text: isBalanced
-                ? "Інваріант подвійного запису підтверджено · кожен DEBIT збалансовано парним CREDIT"
+                ? staffView
+                  ? "Інваріант подвійного запису підтверджено · кожен DEBIT збалансовано парним CREDIT"
+                  : "Глобальний інваріант подвійного запису банку підтверджено"
                 : "УВАГА: порушення інваріанту подвійного запису!",
             }),
           ]),
           el("span", {
             className: "ledger-verify-bar__sum",
-            text: `SUM(signed_amount) = ${fmtUAH(val)} · ${entries.length} проводок`,
+            text: staffView
+              ? `SUM(signed_amount) = ${fmtUAH(val)} · ${countLabel}`
+              : `SUM(ledger) = ${fmtUAH(val)} · ваші ${countLabel}`,
           }),
         ],
       ),
     );
   }
 
-  if (!entries.length) {
+  if (!filtered.length) {
     container.replaceChildren(
       el("div", { className: "bank-empty" }, [
         createIcon("ledger", 24),
-        el("div", { className: "bank-empty__title", text: "Проводок ще немає" }),
+        el("div", {
+          className: "bank-empty__title",
+          text:
+            entries.length === 0
+              ? "Проводок ще немає"
+              : "За цим фільтром або запитом проводок не знайдено",
+        }),
         el("p", {
           className: "bank-muted",
-          text: "Усі рухи коштів автоматично фіксуються в append-only журналі ledger_entries.",
+          text:
+            entries.length === 0
+              ? "Усі рухи коштів автоматично фіксуються в append-only журналі ledger_entries."
+              : "Спробуйте очистити пошук або обрати фільтр «Усі».",
         }),
       ]),
     );
     return;
   }
 
-  const tbodyRows = entries.map((entry) => {
+  const tbodyRows = filtered.map((entry) => {
     const isCredit = entry.entry_type === "credit";
     const txShort = String(entry.tx_group_id || "").slice(0, 12);
     return el("tr", {}, [
       el("td", {
-        className: "col-mono",
+        className: "col-mono col-tx",
         text: txShort,
         attrs: { title: entry.tx_group_id || "" },
       }),
-      el("td", {}, [
-        el("strong", { text: entry.owner_name }),
+      el("td", { className: "col-account" }, [
+        el("strong", {
+          text: entry.owner_name,
+          attrs: { title: entry.owner_name || "" },
+        }),
         el("span", {
           className: "table-sub mono",
           text: String(entry.account_type || "").toUpperCase(),
@@ -1468,7 +2494,7 @@ function renderDashboardLedger(entries, ledgerChecksum) {
         text: fmtUAH(entry.balance_after),
       }),
       el("td", {
-        className: "col-mono",
+        className: "col-mono col-time",
         text: fmtTime(entry.created_at),
       }),
     ]);
@@ -1476,7 +2502,7 @@ function renderDashboardLedger(entries, ledgerChecksum) {
 
   container.replaceChildren(
     el("div", { className: "bank-table-wrap" }, [
-      el("table", { className: "bank-table" }, [
+      el("table", { className: "bank-table bank-table--ledger" }, [
         el("thead", {}, [
           el("tr", {}, [
             el("th", { text: "TX Group" }),
@@ -1485,7 +2511,7 @@ function renderDashboardLedger(entries, ledgerChecksum) {
             el("th", { text: "Тип" }),
             el("th", { className: "col-num", text: "Сума" }),
             el("th", { className: "col-num", text: "Залишок після" }),
-            el("th", { text: "Час" }),
+            el("th", { className: "col-time", text: "Час" }),
           ]),
         ]),
         el("tbody", {}, tbodyRows),
@@ -1517,35 +2543,54 @@ function renderDashboardWebhooks(webhooks) {
 
   const tbodyRows = webhooks.map((wh) => {
     const ok = wh.http_status >= 200 && wh.http_status < 300;
-    return el("tr", {}, [
-      el("td", {}, [
-        el("strong", { className: "mono", text: wh.event_type }),
-        el("span", {
-          className: "table-sub mono",
-          text: `Invoice ${String(wh.invoice_id || "").slice(0, 12)}…`,
-          attrs: { title: wh.invoice_id || "" },
+    return el(
+      "tr",
+      {
+        className: "is-clickable",
+        attrs: {
+          tabindex: "0",
+          title: "Натисніть для інспекції деталей та повтору доставки",
+        },
+        on: {
+          click: () => openWebhookModal(wh),
+          keydown: (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              openWebhookModal(wh);
+            }
+          },
+        },
+      },
+      [
+        el("td", {}, [
+          el("strong", { className: "mono", text: wh.event_type }),
+          el("span", {
+            className: "table-sub mono",
+            text: `Invoice ${String(wh.invoice_id || "").slice(0, 12)}…`,
+            attrs: { title: wh.invoice_id || "" },
+          }),
+        ]),
+        el("td", {}, [
+          el("span", {
+            className: `status-badge ${ok ? "status-badge--ok" : "status-badge--declined"}`,
+            text: `HTTP ${wh.http_status ?? "ERR"} · ${wh.attempts}x`,
+          }),
+        ]),
+        el("td", {
+          className: "col-trunc mono",
+          text: wh.target_url,
+          attrs: { title: wh.target_url },
         }),
-      ]),
-      el("td", {}, [
-        el("span", {
-          className: `status-badge ${ok ? "status-badge--ok" : "status-badge--declined"}`,
-          text: `HTTP ${wh.http_status ?? "ERR"} · ${wh.attempts}x`,
+        el("td", {
+          className: "col-mono",
+          text: wh.signature_preview,
         }),
-      ]),
-      el("td", {
-        className: "col-trunc mono",
-        text: wh.target_url,
-        attrs: { title: wh.target_url },
-      }),
-      el("td", {
-        className: "col-mono",
-        text: wh.signature_preview,
-      }),
-      el("td", {
-        className: "col-mono",
-        text: fmtTime(wh.created_at),
-      }),
-    ]);
+        el("td", {
+          className: "col-mono",
+          text: fmtTime(wh.created_at),
+        }),
+      ],
+    );
   });
 
   container.replaceChildren(
@@ -1569,6 +2614,22 @@ function renderDashboardWebhooks(webhooks) {
 // =============================================================================
 // HOSTED CHECKOUT PAGE (/pay/{invoice_id})
 // =============================================================================
+function showHostedCheckoutAuthGate(root) {
+  updateHeaderAuthState(null);
+  setChildren(
+    root,
+    buildLoginCard({
+      title: "Підтвердіть особу для оплати",
+      subtitle:
+        "Увійдіть у свій акаунт CORPUS BANK, щоб обрати власну картку та сплатити інвойс.",
+      wrapCard: false,
+      onAuthenticated: async () => {
+        await loadHostedCheckout();
+      },
+    }),
+  );
+}
+
 async function loadHostedCheckout() {
   const root = document.getElementById("pay-root");
   if (!root) return;
@@ -1594,21 +2655,11 @@ async function loadHostedCheckout() {
     renderHostedCheckout(root, inv, cards, "");
   } catch (err) {
     if (err.status === 401) {
-      updateHeaderAuthState(null);
-      root.replaceChildren(
-        buildLoginCard({
-          title: "Підтвердіть особу для оплати",
-          subtitle:
-            "Увійдіть у свій акаунт CORPUS BANK, щоб обрати власну картку та сплатити інвойс.",
-          wrapCard: false,
-          onAuthenticated: async () => {
-            await loadHostedCheckout();
-          },
-        }),
-      );
+      showHostedCheckoutAuthGate(root);
       return;
     }
-    root.replaceChildren(
+    setChildren(
+      root,
       el("div", { className: "pay-error", text: err.message }),
       el(
         "a",
@@ -1812,7 +2863,8 @@ function renderHostedCheckout(root, inv, cards, errorMsg, paidResult = null) {
     [createIcon("lock", 15), el("span", { text: `Сплатити ${fmtUAH(inv.amount)}` })],
   );
 
-  root.replaceChildren(
+  setChildren(
+    root,
     el("div", { className: "pay-summary" }, [
       el("div", { className: "pay-summary__head" }, [
         el("span", {
@@ -1864,9 +2916,13 @@ function renderHostedCheckout(root, inv, cards, errorMsg, paidResult = null) {
 // =============================================================================
 // BOOTSTRAP
 // =============================================================================
-document.addEventListener("DOMContentLoaded", () => {
+async function bootstrapBankApp() {
+  if (isBootstrapped) return;
+  isBootstrapped = true;
+
   const page = document.body.dataset.page || "dashboard";
   hydrateStaticChrome(page);
+  updateHeaderAuthState(null);
 
   document.getElementById("btn-theme-toggle")?.addEventListener("click", () => {
     const current = document.documentElement.dataset.theme === "light" ? "light" : "dark";
@@ -1883,14 +2939,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape") return;
-    const topupModal = document.getElementById("topup-modal");
-    if (topupModal && !topupModal.classList.contains("is-hidden")) {
-      closeModalById("topup-modal");
-      return;
-    }
-    const receiptModal = document.getElementById("receipt-modal");
-    if (receiptModal && !receiptModal.classList.contains("is-hidden")) {
-      closeModalById("receipt-modal");
+    for (const modalId of MODAL_IDS) {
+      if (isModalVisible(modalId)) {
+        closeModalById(modalId);
+        return;
+      }
     }
   });
 
@@ -1924,6 +2977,49 @@ document.addEventListener("DOMContentLoaded", () => {
       ?.addEventListener("click", () => closeModalById("topup-modal"));
 
     document
+      .getElementById("refund-modal-backdrop")
+      ?.addEventListener("click", () => closeModalById("refund-modal"));
+    document
+      .getElementById("btn-close-refund-modal")
+      ?.addEventListener("click", () => closeModalById("refund-modal"));
+
+    document
+      .getElementById("webhook-modal-backdrop")
+      ?.addEventListener("click", () => closeModalById("webhook-modal"));
+    document
+      .getElementById("btn-close-webhook-modal")
+      ?.addEventListener("click", () => closeModalById("webhook-modal"));
+
+    document
+      .getElementById("bank-invoice-search")
+      ?.addEventListener("input", (ev) => {
+        activeInvoiceSearch = ev.target.value || "";
+        if (lastDashboardData) {
+          renderDashboardInvoices(lastDashboardData.invoices || []);
+        }
+      });
+
+    document
+      .getElementById("btn-export-invoices-csv")
+      ?.addEventListener("click", exportInvoicesCsv);
+
+    document
+      .getElementById("bank-ledger-search")
+      ?.addEventListener("input", (ev) => {
+        activeLedgerSearch = ev.target.value || "";
+        if (lastDashboardData) {
+          renderDashboardLedger(
+            lastDashboardData.ledger || [],
+            lastDashboardData.ledger_checksum,
+          );
+        }
+      });
+
+    document
+      .getElementById("btn-export-ledger-csv")
+      ?.addEventListener("click", exportLedgerCsv);
+
+    document
       .getElementById("btn-view-all-ledger")
       ?.addEventListener("click", () => switchWorkspaceTab("ledger"));
 
@@ -1932,17 +3028,36 @@ document.addEventListener("DOMContentLoaded", () => {
         switchWorkspaceTab(tabBtn.dataset.workspaceTab);
         if (lastDashboardData && tabBtn.dataset.workspaceTab === "invoices") {
           renderDashboardInvoices(lastDashboardData.invoices || []);
+        } else if (lastDashboardData && tabBtn.dataset.workspaceTab === "ledger") {
+          renderDashboardLedger(
+            lastDashboardData.ledger || [],
+            lastDashboardData.ledger_checksum,
+          );
         }
       });
     }
 
-    loadDashboard();
-    setInterval(() => {
-      if (!isAuthGateVisible && !isAnyModalOpen()) {
-        loadDashboard({ notifyNew: true });
-      }
-    }, 4000);
+    const session = await fetchAuthSession();
+    if (session.authenticated && session.user) {
+      updateHeaderAuthState(session.user);
+      await loadDashboard();
+    } else {
+      showDashboardAuthGate();
+    }
   } else if (page === "pay") {
-    loadHostedCheckout();
+    const session = await fetchAuthSession();
+    const root = document.getElementById("pay-root");
+    if (session.authenticated && session.user) {
+      updateHeaderAuthState(session.user);
+      await loadHostedCheckout();
+    } else if (root) {
+      showHostedCheckoutAuthGate(root);
+    }
   }
-});
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", bootstrapBankApp, { once: true });
+} else {
+  bootstrapBankApp();
+}

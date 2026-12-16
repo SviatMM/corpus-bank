@@ -75,6 +75,29 @@ class RefundInvoiceRequest(BaseModel):
     idempotency_key: str | None = Field(default=None, min_length=4, max_length=120)
 
 
+class AdminRefundRequest(BaseModel):
+    """Запит адміністратора CORPUS BANK на часткове або повне повернення коштів."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    amount: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
+    reason: str = Field(
+        default="Повернення адміністратором CORPUS BANK",
+        min_length=1,
+        max_length=300,
+    )
+    idempotency_key: str | None = Field(default=None, min_length=4, max_length=120)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str) -> str:
+        """Нормалізувати причину повернення й відхилити порожній рядок із пробілів."""
+        clean = value.strip()
+        if not clean:
+            raise ValueError("Причина повернення не може бути порожньою")
+        return clean
+
+
 class TopupAccountRequest(BaseModel):
     """Запит на поповнення віртуального рахунку через казначейство."""
 
@@ -121,6 +144,15 @@ class AuthMeResponse(BaseModel):
     """Відповідь профілю поточного автентифікованого користувача банку."""
 
     user: BankUserOut
+
+
+class AuthSessionResponse(BaseModel):
+    """Стан браузерної сесії користувача та несекретні прапорці інтерфейсу."""
+
+    authenticated: bool
+    user: BankUserOut | None = None
+    dev_hints_enabled: bool
+    store_url: str
 
 
 class LogoutResponse(BaseModel):
@@ -319,6 +351,7 @@ class DashboardInvoiceOut(BaseModel):
     description: str
     status: str
     payer_name: str | None = None
+    customer_email: str | None = None
     card_last4: str | None = None
     bank_receipt_code: str | None = None
     decline_reason: str | None = None
@@ -353,7 +386,24 @@ class WebhookDeliveryOut(BaseModel):
     http_status: int | None = None
     attempts: int
     signature_preview: str
+    response_body: str = ""
     created_at: str
+
+
+class WebhookRetryResponse(BaseModel):
+    """Результат повторної доставки HMAC-вебхука адміністратором банку."""
+
+    original_delivery_id: int
+    delivery_id: int
+    outbox_event_id: str
+    invoice_id: str
+    event_type: str
+    target_url: str
+    http_status: int | None = None
+    attempts: int
+    delivered: bool
+    signature_preview: str
+    response_body: str = ""
 
 
 class DashboardResponse(BaseModel):

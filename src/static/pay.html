@@ -33,15 +33,17 @@
         <button
           type="button"
           id="btn-enable-push"
-          class="bank-btn bank-btn--subtle bank-btn--icon"
+          class="bank-btn bank-btn--subtle bank-btn--icon is-hidden"
           aria-label="Сповіщення macOS"
           title="Увімкнути сповіщення macOS"
+          hidden
         ></button>
-        <span id="bank-user-badge" class="bank-pill bank-pill--user is-hidden"></span>
+        <span id="bank-user-badge" class="bank-pill bank-pill--user is-hidden" hidden></span>
         <button
           type="button"
           id="btn-logout-bank"
           class="bank-btn bank-btn--danger bank-btn--sm is-hidden"
+          hidden
         ></button>
         <a id="link-bank-cabinet" href="/" class="bank-btn bank-btn--subtle bank-btn--sm"></a>
       </div>
@@ -53,7 +55,7 @@
       </section>
     </main>
 
-    <div id="bank-toast" class="bank-toast is-hidden" role="status" aria-live="polite"></div>
+    <div id="bank-toast" class="bank-toast is-hidden" role="status" aria-live="polite" hidden></div>
     <script type="module" src="/static/bank.js"></script>
   </body>
 </html>

@@ -1297,3 +1297,282 @@ def test_seeded_dev_users_exist_and_own_seeded_accounts(bank_db_ready: None) -> 
     assert linked is not None
     assert linked["user_email"] == "hmarasvatoslav@gmail.com"
     assert linked["role"] == "customer"
+
+
+def test_auth_session_returns_200_for_anonymous_active_and_revoked_cookie(
+    bank_sandbox: BankTestSandbox,
+) -> None:
+    """GET /api/v1/auth/session віддає 200 без 401 і скидає прострочений cookie."""
+    user = bank_sandbox.create_user(role="customer", full_name="Сесія Клієнт")
+
+    # 1. Анонімний запит отримує 200 OK із authenticated=False
+    st_anon, anon_body, _ = asgi_request("GET", "/api/v1/auth/session")
+    assert st_anon == 200
+    assert anon_body["authenticated"] is False
+    assert anon_body["user"] is None
+
+    # 2. З валідним HttpOnly cookie повертає authenticated=True і профіль користувача
+    _token, cookie_token = _login_user_token(user["email"], user["password"])
+    st_auth, auth_body, _ = asgi_request(
+        "GET",
+        "/api/v1/auth/session",
+        cookies={bank_api.SESSION_COOKIE_NAME: cookie_token},
+    )
+    assert st_auth == 200
+    assert auth_body["authenticated"] is True
+    assert auth_body["user"]["email"] == user["email"]
+
+    # 3. Після logout прострочений cookie повертає 200 (authenticated=False) і чиститься
+    st_out, _, _ = asgi_request(
+        "POST",
+        "/api/v1/auth/logout",
+        cookies={bank_api.SESSION_COOKIE_NAME: cookie_token},
+    )
+    assert st_out == 200
+
+    st_stale, stale_body, stale_headers = asgi_request(
+        "GET",
+        "/api/v1/auth/session",
+        cookies={bank_api.SESSION_COOKIE_NAME: cookie_token},
+    )
+    assert st_stale == 200
+    assert stale_body["authenticated"] is False
+    assert stale_body["user"] is None
+    set_cookie_raw = " ".join(stale_headers.get("set-cookie", [])).lower()
+    assert bank_api.SESSION_COOKIE_NAME in set_cookie_raw
+
+
+def test_staff_dashboard_ledger_includes_treasury_and_balanced_tx_groups(
+    bank_sandbox: BankTestSandbox,
+) -> None:
+    """Дашборд staff включає treasury-плечі й лише повні пари tx_group_id (SUM=0)."""
+    # 1. Створюємо адміна, клієнта, мерчанта й виконуємо topup + pay + partial refund
+    admin = bank_sandbox.create_user(role="admin", full_name="Адмін Аудиту")
+    customer = bank_sandbox.create_user(role="customer", full_name="Клієнт Аудиту")
+    acc = bank_sandbox.create_account_and_card(
+        user_id=customer["id"],
+        email=customer["email"],
+        owner_name=customer["full_name"],
+        balance=Decimal("1000.00"),
+    )
+    merchant = bank_sandbox.create_merchant()
+
+    topup = bank_service.topup_account(
+        acc["account_id"], Decimal("1500.00"), current_user=admin
+    )
+    bank_sandbox.tx_group_ids.append(topup["tx_group_id"])
+
+    inv = bank_service.create_invoice(
+        merchant_api_key=merchant["api_key"],
+        external_order_id="AUDIT-PAIR-1",
+        idempotency_key=f"audit-pair-{secrets.token_hex(5)}",
+        amount=Decimal("800.00"),
+        description="Перевірка парності ledger",
+        customer_email=customer["email"],
+        return_url="http://127.0.0.1:8000",
+    )
+    bank_sandbox.invoice_ids.append(inv["invoice_id"])
+    bank_service.pay_invoice(inv["invoice_id"], acc["card_id"], current_user=customer)
+    bank_service.refund_invoice(
+        merchant_api_key=merchant["api_key"],
+        invoice_id=inv["invoice_id"],
+        amount=Decimal("250.00"),
+        idempotency_key=f"audit-ref-{secrets.token_hex(4)}",
+        reason="Частковий рефанд аудиту",
+    )
+
+    # 2. Запитуємо дашборд адміністратора і перевіряємо treasury + нульовий баланс пар
+    adm_token, _ = _login_user_token(admin["email"], admin["password"])
+    st_dash, dash, _ = asgi_request(
+        "GET",
+        "/api/v1/dashboard",
+        headers={"Authorization": f"Bearer {adm_token}"},
+    )
+    assert st_dash == 200
+    ledger_rows = dash["ledger"]
+    assert len(ledger_rows) >= 6
+
+    account_types = {row["account_type"] for row in ledger_rows}
+    assert "treasury" in account_types
+    assert "customer" in account_types
+    assert "merchant" in account_types
+
+    # 3. Кожна tx_group_id у видимій вибірці має DEBIT + CREDIT і SUM == 0.00
+    groups: dict[str, list[dict[str, Any]]] = {}
+    total_visible = Decimal("0.00")
+    for row in ledger_rows:
+        groups.setdefault(row["tx_group_id"], []).append(row)
+        total_visible += Decimal(str(row["signed_amount"])).quantize(Decimal("0.01"))
+
+    assert topup["tx_group_id"] in groups
+    for tx_gid, legs in groups.items():
+        entry_types = {leg["entry_type"] for leg in legs}
+        assert entry_types == {"debit", "credit"}, f"Розірвана пара {tx_gid}: {legs}"
+        grp_sum = sum(
+            (
+                Decimal(str(leg["signed_amount"])).quantize(Decimal("0.01"))
+                for leg in legs
+            ),
+            Decimal("0.00"),
+        )
+        assert grp_sum == Decimal("0.00"), f"Дисбаланс у {tx_gid}: {grp_sum}"
+
+    assert total_visible == Decimal("0.00")
+
+
+def test_static_ui_hardening_hidden_controls_lining_nums_and_safe_children() -> None:
+    """HTML ховає auth-кнопки через hidden, CSS задає lnum/tnum, JS без null в DOM."""
+    index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    bank_css = (STATIC_DIR / "bank.css").read_text(encoding="utf-8")
+    bank_js = (STATIC_DIR / "bank.js").read_text(encoding="utf-8")
+
+    # 1. Авторизовані кнопки в index.html сховані атрибутом hidden із самого старту
+    for control_id in (
+        'id="btn-enable-push"',
+        'id="btn-refresh-bank"',
+        'id="btn-logout-bank"',
+        'id="link-back-store"',
+    ):
+        idx = index_html.index(control_id)
+        snippet = index_html[idx : idx + 260]
+        assert "hidden" in snippet, f"Очікували атрибут hidden для {control_id}"
+
+    # 2. CSS застосовує lining-nums + OpenType lnum/tnum для KPI-значень
+    assert "font-variant-numeric: lining-nums tabular-nums;" in bank_css
+    assert 'font-feature-settings: "lnum" 1, "tnum" 1;' in bank_css
+
+    # 3. JS використовує /api/v1/auth/session і безпечний setChildren без null у DOM
+    assert "/api/v1/auth/session" in bank_js
+    assert "devHintsEnabled" in bank_js
+    assert "formatInvoiceSubtitle" in bank_js
+    assert "getEffectiveInvoiceStatus" in bank_js
+
+
+def test_admin_refund_and_webhook_retry_rbac_and_ledger_invariant(
+    bank_sandbox: BankTestSandbox,
+) -> None:
+    """Адмін-рефанд і ретрай вебхука: 401/403 RBAC, SUM(ledger)==0, Outbox, 404."""
+    admin = bank_sandbox.create_user(role="admin", full_name="Bank Admin Test")
+    customer = bank_sandbox.create_user(role="customer", full_name="Bank Customer Test")
+    acc = bank_sandbox.create_account_and_card(
+        user_id=customer["id"],
+        email=customer["email"],
+        owner_name=customer["full_name"],
+        balance=Decimal("1000.00"),
+    )
+    merchant = bank_sandbox.create_merchant()
+    inv = bank_service.create_invoice(
+        merchant_api_key=merchant["api_key"],
+        external_order_id="ADM-REF-1",
+        idempotency_key=f"adm-ref-{secrets.token_hex(5)}",
+        amount=Decimal("600.00"),
+        description="CORPUS TERRAE · Замовлення #ADM-REF-1",
+        customer_email=customer["email"],
+        return_url="http://127.0.0.1:8000",
+    )
+    bank_sandbox.invoice_ids.append(inv["invoice_id"])
+    bank_service.pay_invoice(inv["invoice_id"], acc["card_id"], current_user=customer)
+
+    adm_token, _ = _login_user_token(admin["email"], admin["password"])
+    cust_token, _ = _login_user_token(customer["email"], customer["password"])
+
+    # 1. Анонімний запит і звичайний клієнт отримують 401 / 403
+    st_anon, _, _ = asgi_request(
+        "POST",
+        f"/api/v1/admin/invoices/{inv['invoice_id']}/refund",
+        payload={"amount": "100.00", "reason": "anon"},
+    )
+    assert st_anon == 401
+
+    st_cust, _, _ = asgi_request(
+        "POST",
+        f"/api/v1/admin/invoices/{inv['invoice_id']}/refund",
+        headers={"Authorization": f"Bearer {cust_token}"},
+        payload={"amount": "100.00", "reason": "forbidden"},
+    )
+    assert st_cust == 403
+
+    # 2. Адмін виконує часткове повернення 250.00 UAH + перевірка переплати 400
+    st_adm, ref_data, _ = asgi_request(
+        "POST",
+        f"/api/v1/admin/invoices/{inv['invoice_id']}/refund",
+        headers={"Authorization": f"Bearer {adm_token}"},
+        payload={
+            "amount": "250.00",
+            "reason": "Часткове повернення адміном",
+            "idempotency_key": f"adm-part-{secrets.token_hex(4)}",
+        },
+    )
+    assert st_adm == 200
+    assert Decimal(str(ref_data["amount"])) == Decimal("250.00")
+    assert Decimal(str(ref_data["remaining_amount"])) == Decimal("350.00")
+
+    st_over, _, _ = asgi_request(
+        "POST",
+        f"/api/v1/admin/invoices/{inv['invoice_id']}/refund",
+        headers={"Authorization": f"Bearer {adm_token}"},
+        payload={"amount": "500.00", "reason": "over"},
+    )
+    assert st_over == 400
+
+    with bank_db.get_bank_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(signed_amount), 0) AS net
+            FROM ledger_entries
+            """
+        )
+        assert Decimal(str(cur.fetchone()["net"])) == Decimal("0.00")
+
+        cur.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM bank_outbox_events
+            WHERE aggregate_id = %s AND event_type = 'invoice.refunded'
+            """,
+            (inv["invoice_id"],),
+        )
+        assert int(cur.fetchone()["cnt"]) == 1
+
+        cur.execute(
+            """
+            SELECT id FROM webhook_deliveries
+            WHERE invoice_id = %s
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (inv["invoice_id"],),
+        )
+        delivery_row = cur.fetchone()
+        assert delivery_row is not None
+        delivery_id = int(delivery_row["id"])
+
+    # 3. Webhook retry: 401/403/404 та успішний адмін-ретрай 200
+    st_wh_anon, _, _ = asgi_request(
+        "POST",
+        f"/api/v1/admin/webhooks/{delivery_id}/retry",
+    )
+    assert st_wh_anon == 401
+
+    st_wh_cust, _, _ = asgi_request(
+        "POST",
+        f"/api/v1/admin/webhooks/{delivery_id}/retry",
+        headers={"Authorization": f"Bearer {cust_token}"},
+    )
+    assert st_wh_cust == 403
+
+    st_wh_404, _, _ = asgi_request(
+        "POST",
+        "/api/v1/admin/webhooks/999999999/retry",
+        headers={"Authorization": f"Bearer {adm_token}"},
+    )
+    assert st_wh_404 == 404
+
+    st_wh_ok, retry_data, _ = asgi_request(
+        "POST",
+        f"/api/v1/admin/webhooks/{delivery_id}/retry",
+        headers={"Authorization": f"Bearer {adm_token}"},
+    )
+    assert st_wh_ok == 200
+    assert retry_data["original_delivery_id"] == delivery_id
+    assert retry_data["invoice_id"] == inv["invoice_id"]

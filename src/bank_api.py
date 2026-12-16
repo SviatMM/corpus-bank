@@ -26,8 +26,10 @@ from logging_setup import (
     install_health_check_filter,
 )
 from schemas import (
+    AdminRefundRequest,
     AuthLoginResponse,
     AuthMeResponse,
+    AuthSessionResponse,
     BankLoginRequest,
     CreateInvoiceRequest,
     DashboardResponse,
@@ -45,10 +47,12 @@ from schemas import (
     RefundInvoiceResponse,
     TopupAccountRequest,
     TopupAccountResponse,
+    WebhookRetryResponse,
 )
 
 __all__ = [
     "SESSION_COOKIE_NAME",
+    "AdminRefundRequest",
     "BankLoginRequest",
     "CreateInvoiceRequest",
     "FreezeCardRequest",
@@ -311,6 +315,46 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
             }
         }
 
+    @application.get(
+        "/api/v1/auth/session",
+        response_model=AuthSessionResponse,
+        tags=["auth"],
+    )
+    def auth_session_route(request: Request, response: Response) -> dict[str, Any]:
+        """Повернути стан сесії без HTTP 401 і несекретні параметри UI середовища."""
+        # 1. Визначаємо режим середовища для безпечного приховування dev-підказок у prod
+        is_prod = (
+            active_settings.app_env == "production"
+            or bank_config.bank_settings.app_env == "production"
+        )
+        session_payload: dict[str, Any] = {
+            "authenticated": False,
+            "user": None,
+            "dev_hints_enabled": not is_prod,
+            "store_url": active_settings.store_public_url,
+        }
+
+        # 2. Валідуємо наявний токен/cookie без генерації помилки 401 для браузера
+        raw_token = _extract_session_token(request)
+        if not raw_token:
+            return session_payload
+
+        try:
+            user = bank_service.authenticate_bank_session(raw_token)
+        except bank_service.BankError:
+            if SESSION_COOKIE_NAME in request.cookies:
+                response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+            return session_payload
+
+        session_payload["authenticated"] = True
+        session_payload["user"] = {
+            "id": user["id"],
+            "email": user["email"],
+            "full_name": user["full_name"],
+            "role": user["role"],
+        }
+        return session_payload
+
     @application.post(
         "/api/v1/auth/logout", response_model=LogoutResponse, tags=["auth"]
     )
@@ -409,6 +453,46 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
             reason=body.reason,
             amount=body.amount,
             idempotency_key=effective_idem,
+        )
+
+    @application.post(
+        "/api/v1/admin/invoices/{invoice_id}/refund",
+        response_model=RefundInvoiceResponse,
+        tags=["admin"],
+    )
+    def admin_refund_invoice_route(
+        invoice_id: str,
+        body: AdminRefundRequest,
+        request: Request,
+        idempotency_key_header: str | None = Header(
+            default=None, alias="Idempotency-Key"
+        ),
+    ) -> dict[str, Any]:
+        """Повернути кошти (частково або повністю) через адмін-панель банку."""
+        current_user = _require_bank_user(request)
+        effective_idem = body.idempotency_key or idempotency_key_header
+        return bank_service.admin_refund_invoice(
+            invoice_id=invoice_id,
+            reason=body.reason,
+            amount=body.amount,
+            idempotency_key=effective_idem,
+            current_user=current_user,
+        )
+
+    @application.post(
+        "/api/v1/admin/webhooks/{delivery_id}/retry",
+        response_model=WebhookRetryResponse,
+        tags=["admin"],
+    )
+    def admin_retry_webhook_route(
+        delivery_id: int,
+        request: Request,
+    ) -> dict[str, Any]:
+        """Повторно доставити HMAC-вебхук за delivery_id (лише admin)."""
+        current_user = _require_bank_user(request)
+        return bank_service.retry_webhook_delivery(
+            delivery_id=delivery_id,
+            current_user=current_user,
         )
 
     @application.post(
