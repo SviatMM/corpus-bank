@@ -1,15 +1,20 @@
 """Автономні юніт-тести мікросервісу CORPUS BANK: криптографія, HMAC, DTO й конфіг."""
 
 import asyncio
+import importlib.util
 import re
 import time
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from pydantic import ValidationError
 
 import bank_api
+import db as bank_db
+import outbox_worker as bank_outbox_worker
 import schemas
 from bank_api import (
     BankLoginRequest,
@@ -271,6 +276,7 @@ def test_schemas_module_owns_dtos_and_bank_api_reexports() -> None:
         "FreezeCardResponse",
         "RecentEventsResponse",
         "DashboardResponse",
+        "OutboxDrainResponse",
     )
     for name in expected_response_models:
         cls = getattr(schemas, name)
@@ -368,6 +374,16 @@ def test_openapi_schema_has_typed_response_models_for_all_json_routes() -> None:
             "get",
             "200",
         ): "#/components/schemas/RecentEventsResponse",
+        (
+            "/api/v1/internal/outbox/drain",
+            "get",
+            "200",
+        ): "#/components/schemas/OutboxDrainResponse",
+        (
+            "/api/v1/internal/outbox/drain",
+            "post",
+            "200",
+        ): "#/components/schemas/OutboxDrainResponse",
     }
 
     # 2. Жоден /api/v1/* маршрут не може залишитись без перевіреної типізованої схеми
@@ -426,3 +442,195 @@ def test_auth_session_endpoint_gates_dev_hints_by_app_env() -> None:
     assert prod_body["user"] is None
     assert prod_body["dev_hints_enabled"] is False
     assert prod_body["store_url"] == "https://shop.corpusterrae.ua"
+
+
+def test_vercel_main_entrypoint_exports_fastapi_app() -> None:
+    """Кореневий main.py додає src у sys.path і реекспортує FastAPI app."""
+    # 1. Завантажуємо кореневий main.py через importlib як Vercel Python Runtime
+    repo_root = Path(__file__).resolve().parents[2]
+    main_path = repo_root / "main.py"
+    assert main_path.is_file()
+
+    spec = importlib.util.spec_from_file_location("corpus_bank_vercel_main", main_path)
+    assert spec is not None
+    assert spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 2. Перевіряємо експорт FastAPI-додатку та наявність маршруту health
+    assert isinstance(mod.app, FastAPI)
+    assert mod.app is bank_api.app
+
+
+def test_supavisor_pooler_detection_and_vercel_pool_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Supavisor Transaction Pooler вимикає prepared statements і startup -c options."""
+    # 1. Прямий PostgreSQL (локальний Docker) зберігає DB_SESSION_OPTIONS
+    monkeypatch.delenv("DB_TRANSACTION_POOLER", raising=False)
+    monkeypatch.delenv("VERCEL", raising=False)
+    direct_kwargs = bank_db._build_connect_kwargs(
+        "postgresql://bank_admin:secret@127.0.0.1:5434/bank_db"
+    )
+    assert direct_kwargs["options"] == bank_db.DB_SESSION_OPTIONS
+    assert "prepare_threshold" not in direct_kwargs
+    assert bank_db._resolve_pool_bounds() == (1, 20)
+
+    # 2. Порт :6543, хост pooler.supabase.com та DB_TRANSACTION_POOLER=1 вмикають режим
+    for pooler_url in (
+        "postgresql://postgres.ref:pw@aws-0-eu-central-1.pooler.supabase.com:6543/postgres",
+        "postgresql://postgres.ref:pw@aws-0-eu-central-1.pooler.supabase.com:5432/postgres",
+        "postgresql://bank_admin:pw@db.internal:6543/bank_db",
+    ):
+        pooler_kwargs = bank_db._build_connect_kwargs(pooler_url)
+        assert pooler_kwargs["prepare_threshold"] is None
+        assert "options" not in pooler_kwargs
+
+    monkeypatch.setenv("DB_TRANSACTION_POOLER", "1")
+    env_kwargs = bank_db._build_connect_kwargs(
+        "postgresql://bank_admin:secret@127.0.0.1:5434/bank_db"
+    )
+    assert env_kwargs["prepare_threshold"] is None
+    assert "options" not in env_kwargs
+
+    # 3. У середовищі VERCEL=1 ліміти пулу звужуються до (0, 4)
+    monkeypatch.setenv("VERCEL", "1")
+    assert bank_db._resolve_pool_bounds() == (0, 4)
+
+
+def test_internal_outbox_drain_auth_and_batch_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET/POST /api/v1/internal/outbox/drain fail-closed без секрету і приймає auth."""
+    from conftest import asgi_request
+
+    # 1. Готуємо ізольований app із відомим merchant_api_key та стаб relay_once
+    called_limits: list[int] = []
+
+    def _fake_relay_once(*, limit: int = 50, **_kwargs: Any) -> dict[str, Any]:
+        called_limits.append(limit)
+        return {
+            "claimed": 3,
+            "published": 2,
+            "failed": 1,
+            "dead_lettered": 0,
+            "last_error": "HTTP 503",
+        }
+
+    monkeypatch.setattr(bank_outbox_worker, "relay_once", _fake_relay_once)
+    monkeypatch.delenv("CRON_SECRET", raising=False)
+
+    drain_settings = BankSettings(
+        app_env="production",
+        database_url="postgresql://bank_admin:x@127.0.0.1:5434/bank_db",
+        merchant_api_key="prod_bank_merchant_key_secure_2026",
+        webhook_secret="prod_bank_webhook_secret_secure_2026",
+        store_webhook_url="https://shop.corpusterrae.ua/api/v1/webhooks/corpus-bank",
+        public_bank_url="https://pay.corpusbank.ua",
+        store_public_url="https://shop.corpusterrae.ua",
+        log_sql=False,
+        skip_startup_ddl=True,
+        bank_admin_email="admin@corpusbank.ua",
+        bank_admin_password="ProdBankAdmin!2026",
+        allowed_return_hosts=("127.0.0.1", "localhost", "shop.corpusterrae.ua"),
+    )
+    drain_app = create_app(drain_settings)
+
+    # 2. Без заголовків авторизації — 401; із хибним токеном/ключем — 403
+    for method in ("GET", "POST"):
+        st_anon, _, _ = asgi_request(
+            method, "/api/v1/internal/outbox/drain", app_override=drain_app
+        )
+        assert st_anon == 401
+
+        st_bad_bearer, _, _ = asgi_request(
+            method,
+            "/api/v1/internal/outbox/drain",
+            headers={"Authorization": "Bearer wrong-cron-secret"},
+            app_override=drain_app,
+        )
+        assert st_bad_bearer == 403
+
+        st_bad_key, _, _ = asgi_request(
+            method,
+            "/api/v1/internal/outbox/drain",
+            headers={"X-Merchant-Key": "wrong-merchant-key"},
+            app_override=drain_app,
+        )
+        assert st_bad_key == 403
+    assert called_limits == []
+
+    # 3. Валідний Bearer CRON_SECRET на GET запускає батч і повертає OutboxDrainResponse
+    monkeypatch.setenv("CRON_SECRET", "vercel_cron_secret_2026_strong")
+    st_cron, cron_body, _ = asgi_request(
+        "GET",
+        "/api/v1/internal/outbox/drain?limit=15",
+        headers={"Authorization": "Bearer vercel_cron_secret_2026_strong"},
+        app_override=drain_app,
+    )
+    assert st_cron == 200
+    assert cron_body == {
+        "ok": True,
+        "claimed": 3,
+        "processed": 3,
+        "delivered": 2,
+        "published": 2,
+        "failed": 1,
+        "dead_lettered": 0,
+        "last_error": "HTTP 503",
+    }
+
+    # 4. Валідний X-Merchant-Key на POST також успішно запускає 1 батч
+    st_merch, merch_body, _ = asgi_request(
+        "POST",
+        "/api/v1/internal/outbox/drain?limit=10",
+        headers={"X-Merchant-Key": "prod_bank_merchant_key_secure_2026"},
+        app_override=drain_app,
+    )
+    assert st_merch == 200
+    assert merch_body["delivered"] == 2
+    assert merch_body["processed"] == 3
+    assert called_limits == [15, 10]
+
+
+def test_cors_origins_and_show_demo_hints_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CORS включає STORE_PUBLIC_URL і BANK_PUBLIC_URL, а SHOW_DEMO_HINTS керує UI."""
+    from conftest import asgi_request
+
+    # 1. Перевіряємо включення публічних URL у білий список CORS без wildcard
+    prod_settings = BankSettings(
+        app_env="production",
+        database_url="postgresql://bank_admin:x@127.0.0.1:5434/bank_db",
+        merchant_api_key="prod_bank_merchant_key_secure_2026",
+        webhook_secret="prod_bank_webhook_secret_secure_2026",
+        store_webhook_url="https://shop.corpusterrae.ua/api/v1/webhooks/corpus-bank",
+        public_bank_url="https://pay.corpusbank.ua/portal",
+        store_public_url="https://shop.corpusterrae.ua/store",
+        log_sql=False,
+        skip_startup_ddl=True,
+        bank_admin_email="admin@corpusbank.ua",
+        bank_admin_password="ProdBankAdmin!2026",
+        allowed_return_hosts=("127.0.0.1", "localhost", "shop.corpusterrae.ua"),
+    )
+    origins = bank_api._allowed_cors_origins(prod_settings)
+    assert "https://shop.corpusterrae.ua" in origins
+    assert "https://pay.corpusbank.ua" in origins
+    assert "*" not in origins
+
+    # 2. У production SHOW_DEMO_HINTS=true дозволяє показати demo-підказки портфоліо
+    monkeypatch.setenv("SHOW_DEMO_HINTS", "true")
+    prod_app = create_app(prod_settings)
+    st_on, body_on, _ = asgi_request(
+        "GET", "/api/v1/auth/session", app_override=prod_app
+    )
+    assert st_on == 200
+    assert body_on["dev_hints_enabled"] is True
+
+    monkeypatch.setenv("SHOW_DEMO_HINTS", "false")
+    st_off, body_off, _ = asgi_request(
+        "GET", "/api/v1/auth/session", app_override=prod_app
+    )
+    assert st_off == 200
+    assert body_off["dev_hints_enabled"] is False

@@ -406,6 +406,19 @@ class WebhookRetryResponse(BaseModel):
     response_body: str = ""
 
 
+class OutboxDrainResponse(BaseModel):
+    """Результат разового батч-дренажу bank_outbox_events через cron або API."""
+
+    ok: bool = True
+    claimed: int
+    processed: int
+    delivered: int
+    published: int
+    failed: int
+    dead_lettered: int
+    last_error: str | None = None
+
+
 class DashboardResponse(BaseModel):
     """Зведена відповідь дашборду CORPUS BANK у межах прав доступу."""
 

@@ -58,6 +58,8 @@ class BankSettings:
     allowed_return_hosts: tuple[str, ...]
     log_http: bool = True
     log_format: str = "pretty"
+    show_demo_hints: bool | None = None
+    cron_secret: str = ""
 
 
 def load_bank_settings() -> BankSettings:
@@ -107,6 +109,13 @@ def load_bank_settings() -> BankSettings:
     # 4. Повертаємо незмінний об'єкт конфігурації банку
     raw_log_format = os.getenv("LOG_FORMAT", "pretty").strip().lower()
     log_format = "json" if raw_log_format == "json" else "pretty"
+    raw_show_demo = os.getenv("SHOW_DEMO_HINTS")
+    show_demo_hints = (
+        _parse_bool(raw_show_demo, default=False)
+        if raw_show_demo is not None and raw_show_demo.strip() != ""
+        else None
+    )
+    cron_secret = os.getenv("CRON_SECRET", "").strip()
     return BankSettings(
         app_env=app_env,
         database_url=os.getenv(
@@ -128,6 +137,8 @@ def load_bank_settings() -> BankSettings:
         allowed_return_hosts=allowed_return_hosts,
         log_http=_parse_bool(os.getenv("LOG_HTTP", "1"), default=True),
         log_format=log_format,
+        show_demo_hints=show_demo_hints,
+        cron_secret=cron_secret,
     )
 
 

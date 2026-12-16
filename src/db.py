@@ -2,6 +2,7 @@
 
 import contextlib
 import logging
+import os
 import queue
 import re
 import threading
@@ -270,14 +271,41 @@ _pool_lock = threading.Lock()
 _bank_pool: _PoolProtocol | None = None
 
 
-def _build_connect_kwargs() -> dict[str, Any]:
+def _is_transaction_pooler(database_url: str) -> bool:
+    """Визначити режим Supavisor/PgBouncer Transaction Pooler за URL або env."""
+    # 1. Перевіряємо явний прапорець DB_TRANSACTION_POOLER=1 та хост/порт Supavisor
+    if os.getenv("DB_TRANSACTION_POOLER", "").strip() == "1":
+        return True
+    lowered = database_url.lower()
+    return ":6543" in lowered or "pooler.supabase.com" in lowered
+
+
+def _resolve_pool_bounds() -> tuple[int, int]:
+    """Визначити межі (min_size, max_size) пулу з'єднань для Vercel або Docker."""
+    # 1. Для serverless Vercel Functions використовуємо мінімальний лінивий пул (0..4)
+    if os.getenv("VERCEL", "").strip() == "1":
+        return 0, 4
+    # 2. Для локального Docker і dedicated-серверів зберігаємо стандартні межі (1..20)
+    return 1, 20
+
+
+def _build_connect_kwargs(database_url: str | None = None) -> dict[str, Any]:
     """Сформувати параметри підключення psycopg із таймаутами й трасуванням SQL."""
     # 1. Завжди вмикаємо BankTracingCursor для sql_count і slow SQL warning
-    return {
+    target_url = (
+        bank_config.bank_settings.database_url if database_url is None else database_url
+    )
+    kwargs: dict[str, Any] = {
         "row_factory": dict_row,
-        "options": DB_SESSION_OPTIONS,
         "cursor_factory": BankTracingCursor,
     }
+
+    # 2. У Supavisor Transaction Mode вимикаємо prepared statements і startup -c flags
+    if _is_transaction_pooler(target_url):
+        kwargs["prepare_threshold"] = None
+    else:
+        kwargs["options"] = DB_SESSION_OPTIONS
+    return kwargs
 
 
 def _get_pool() -> _PoolProtocol:
@@ -289,22 +317,24 @@ def _get_pool() -> _PoolProtocol:
     with _pool_lock:
         if _bank_pool is not None:
             return _bank_pool
-        conn_kwargs = _build_connect_kwargs()
+        target_url = bank_config.bank_settings.database_url
+        conn_kwargs = _build_connect_kwargs(target_url)
+        min_size, max_size = _resolve_pool_bounds()
         if _PsycopgConnectionPool is not None:
             # 1. Використовуємо офіційний psycopg_pool.ConnectionPool
             _bank_pool = _PsycopgConnectionPool(
-                conninfo=bank_settings.database_url,
-                min_size=1,
-                max_size=20,
+                conninfo=target_url,
+                min_size=min_size,
+                max_size=max_size,
                 open=True,
                 kwargs=conn_kwargs,
             )
         else:
             # 2. Fallback для контейнерів без перезбірки образу (--no-build)
             _bank_pool = _FallbackConnectionPool(
-                bank_settings.database_url,
+                target_url,
                 kwargs=conn_kwargs,
-                max_size=20,
+                max_size=max_size,
             )
         return _bank_pool
 

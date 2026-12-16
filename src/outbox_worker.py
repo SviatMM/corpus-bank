@@ -63,6 +63,7 @@ def relay_once(
     dispatch_fn: DispatchFn | None = None,
 ) -> dict[str, Any]:
     """Обробити один батч pending-подій bank_outbox_events за 2-TX lease патерном."""
+    safe_limit = max(1, min(int(limit), 100))
     claimed_jobs: list[dict[str, Any]] = []
     claimed_ids: list[str] = []
 
@@ -83,7 +84,7 @@ def relay_once(
             LIMIT %s
             FOR UPDATE OF o SKIP LOCKED
             """,
-            (limit,),
+            (safe_limit,),
         )
         rows = cur.fetchall()
         if not rows:

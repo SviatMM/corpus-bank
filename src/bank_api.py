@@ -1,6 +1,7 @@
 """Точка входу незалежного фінтех-сервісу CORPUS BANK (FastAPI, порт 8101)."""
 
 import logging
+import os
 import re
 import time
 import uuid
@@ -8,6 +9,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import psycopg
 from fastapi import FastAPI, Header, Query, Request, Response
@@ -17,7 +19,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 import config as bank_config
+import outbox_worker as bank_outbox_worker
 import service as bank_service
+from crypto import verify_secret_equal
 from db import check_bank_db, close_bank_pool, init_bank_db
 from logging_setup import (
     begin_request_context,
@@ -40,6 +44,7 @@ from schemas import (
     InvoiceDetailsResponse,
     LoginRequest,
     LogoutResponse,
+    OutboxDrainResponse,
     PayInvoiceRequest,
     PayInvoiceResponse,
     RecentEventsResponse,
@@ -118,15 +123,71 @@ def _resolve_merchant_or_user(
     return None, _require_bank_user(request)
 
 
+def _extract_origin(raw_url: str) -> str:
+    """Витягнути чистий CORS-оригін (scheme://netloc) без шляху та слеша."""
+    cleaned = raw_url.strip().rstrip("/")
+    if not cleaned:
+        return ""
+    parsed = urlsplit(cleaned)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return cleaned
+
+
 def _allowed_cors_origins(settings: bank_config.BankSettings) -> list[str]:
     """Сформувати точний білий список CORS-оригінів без wildcard."""
+    # 1. Включаємо локальні dev-оригіни та публічні STORE_PUBLIC_URL / BANK_PUBLIC_URL
     origins = [
         "http://127.0.0.1:8000",
         "http://localhost:8000",
-        settings.store_public_url,
-        settings.public_bank_url,
+        "http://127.0.0.1:8101",
+        "http://localhost:8101",
+        _extract_origin(settings.store_public_url),
+        _extract_origin(settings.public_bank_url),
     ]
     return list(dict.fromkeys(o for o in origins if o))
+
+
+def _require_internal_outbox_auth(
+    request: Request,
+    x_merchant_key: str,
+    settings: bank_config.BankSettings,
+) -> None:
+    """Перевірити Bearer CRON_SECRET або X-Merchant-Key через hmac.compare_digest."""
+    # 1. Дістаємо Bearer-токен із заголовка Authorization (Vercel Cron)
+    auth_header = request.headers.get("authorization", "").strip()
+    bearer_token = ""
+    if auth_header.lower().startswith("bearer "):
+        bearer_token = auth_header[7:].strip()
+
+    # 2. Звіряємо CRON_SECRET у constant-time (лише коли секрет задано)
+    raw_cron_env = os.getenv("CRON_SECRET")
+    expected_cron = (
+        raw_cron_env.strip()
+        if raw_cron_env is not None
+        else settings.cron_secret.strip()
+    )
+    if (
+        expected_cron
+        and bearer_token
+        and verify_secret_equal(bearer_token, expected_cron)
+    ):
+        return
+
+    # 3. Альтернативно звіряємо X-Merchant-Key із BANK_MERCHANT_KEY у constant-time
+    provided_merchant_key = x_merchant_key.strip()
+    expected_merchant_key = settings.merchant_api_key.strip()
+    if (
+        provided_merchant_key
+        and expected_merchant_key
+        and verify_secret_equal(provided_merchant_key, expected_merchant_key)
+    ):
+        return
+
+    # 4. Fail-closed: 401 без облікових даних або 403 при хибному секреті
+    if not bearer_token and not provided_merchant_key:
+        raise bank_service.BankError("Потрібна авторизація internal outbox drain", 401)
+    raise bank_service.BankError("Невірні облікові дані internal outbox drain", 403)
 
 
 @asynccontextmanager
@@ -322,15 +383,24 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
     )
     def auth_session_route(request: Request, response: Response) -> dict[str, Any]:
         """Повернути стан сесії без HTTP 401 і несекретні параметри UI середовища."""
-        # 1. Визначаємо режим середовища для безпечного приховування dev-підказок у prod
+        # 1. Визначаємо режим середовища та опційний override SHOW_DEMO_HINTS
         is_prod = (
             active_settings.app_env == "production"
             or bank_config.bank_settings.app_env == "production"
         )
+        raw_demo_override = os.getenv("SHOW_DEMO_HINTS")
+        if active_settings.show_demo_hints is not None:
+            dev_hints_enabled = active_settings.show_demo_hints
+        elif raw_demo_override is not None and raw_demo_override.strip() != "":
+            dev_hints_enabled = bank_config._parse_bool(
+                raw_demo_override, default=False
+            )
+        else:
+            dev_hints_enabled = not is_prod
         session_payload: dict[str, Any] = {
             "authenticated": False,
             "user": None,
-            "dev_hints_enabled": not is_prod,
+            "dev_hints_enabled": dev_hints_enabled,
             "store_url": active_settings.store_public_url,
         }
 
@@ -550,6 +620,54 @@ def create_app(settings: bank_config.BankSettings | None = None) -> FastAPI:
             current_user=current_user,
             merchant=merchant,
         )
+
+    def _execute_outbox_drain(
+        request: Request,
+        limit: int,
+        x_merchant_key: str,
+    ) -> dict[str, Any]:
+        """Авторизувати запит і виконати 1 обмежений батч bank_outbox_events."""
+        # 1. Перевіряємо секрет Vercel Cron або ключ мерчанта (fail-closed)
+        _require_internal_outbox_auth(request, x_merchant_key, active_settings)
+
+        # 2. Виконуємо 1 обмежений батч 2-TX lease доставки Outbox
+        stats = bank_outbox_worker.relay_once(limit=limit)
+        return {
+            "ok": True,
+            "claimed": int(stats["claimed"]),
+            "processed": int(stats["claimed"]),
+            "delivered": int(stats["published"]),
+            "published": int(stats["published"]),
+            "failed": int(stats["failed"]),
+            "dead_lettered": int(stats["dead_lettered"]),
+            "last_error": stats["last_error"],
+        }
+
+    @application.get(
+        "/api/v1/internal/outbox/drain",
+        response_model=OutboxDrainResponse,
+        tags=["internal"],
+    )
+    def outbox_drain_get_route(
+        request: Request,
+        limit: int = Query(default=25, ge=1, le=50),
+        x_merchant_key: str = Header(default="", alias="X-Merchant-Key"),
+    ) -> dict[str, Any]:
+        """Виконати 1 обмежений батч доставки bank_outbox_events (Vercel Cron GET)."""
+        return _execute_outbox_drain(request, limit, x_merchant_key)
+
+    @application.post(
+        "/api/v1/internal/outbox/drain",
+        response_model=OutboxDrainResponse,
+        tags=["internal"],
+    )
+    def outbox_drain_post_route(
+        request: Request,
+        limit: int = Query(default=25, ge=1, le=50),
+        x_merchant_key: str = Header(default="", alias="X-Merchant-Key"),
+    ) -> dict[str, Any]:
+        """Виконати 1 обмежений батч доставки bank_outbox_events (API POST)."""
+        return _execute_outbox_drain(request, limit, x_merchant_key)
 
     # 5. HTML-оболонки кабінету банку та hosted checkout
     @application.get("/")
