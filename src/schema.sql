@@ -272,7 +272,7 @@ BEGIN
     IF EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'invoices_idempotency_key_key'
-          AND conrelid = 'public.invoices'::regclass
+          AND conrelid = 'invoices'::regclass
     ) THEN
         ALTER TABLE invoices DROP CONSTRAINT invoices_idempotency_key_key;
     END IF;
@@ -280,7 +280,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'uq_bank_invoices_merchant_idem'
-          AND conrelid = 'public.invoices'::regclass
+          AND conrelid = 'invoices'::regclass
     ) THEN
         ALTER TABLE invoices
             ADD CONSTRAINT uq_bank_invoices_merchant_idem
@@ -321,10 +321,11 @@ BEGIN
         IF NOT EXISTS (
             SELECT 1 FROM pg_constraint
             WHERE conname = chk_def.cname
-              AND conrelid = format('public.%I', chk_def.tbl)::regclass
+              AND conrelid = format('%I.%I', current_schema(), chk_def.tbl)::regclass
         ) THEN
             EXECUTE format(
-                'ALTER TABLE public.%I ADD CONSTRAINT %I CHECK (%s)',
+                'ALTER TABLE %I.%I ADD CONSTRAINT %I CHECK (%s)',
+                current_schema(),
                 chk_def.tbl,
                 chk_def.cname,
                 chk_def.expr
@@ -338,12 +339,13 @@ BEGIN
         FROM pg_constraint con
         JOIN pg_class c ON c.oid = con.conrelid
         JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'public'
+        WHERE n.nspname = current_schema()
           AND con.contype = 'c'
           AND con.conname NOT LIKE 'chk_bank_%'
     LOOP
         EXECUTE format(
-            'ALTER TABLE public.%I DROP CONSTRAINT IF EXISTS %I',
+            'ALTER TABLE %I.%I DROP CONSTRAINT IF EXISTS %I',
+            current_schema(),
             rec.tbl_name,
             rec.con_name
         );
